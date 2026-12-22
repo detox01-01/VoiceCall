@@ -74,6 +74,23 @@ export function DialerView({ connected, selfPhone, recentCalls, onLookup, onCall
     };
   }, [phone, connected, selfPhone, onLookup]);
 
+  // Support physical keyboard digits & Backspace on laptops when custom pad is shown
+  useEffect(() => {
+    if (!showPad) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const isDialerInput = el?.getAttribute('data-dialer-input') === 'true';
+      if (!isDialerInput && (el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?.tagName === 'SELECT')) return;
+      if (/^\d$/.test(e.key)) {
+        setPhone((prev) => (prev.length < 10 ? prev + e.key : prev));
+      } else if (e.key === 'Backspace') {
+        setPhone((prev) => prev.slice(0, -1));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showPad]);
+
   const handleCall = async (num = phone, knownName?: string) => {
     const cleaned = normalizePhone(num);
     if (!isValidPhone(cleaned) || cleaned === selfPhone) return;
@@ -119,9 +136,18 @@ export function DialerView({ connected, selfPhone, recentCalls, onLookup, onCall
         <div className="mt-3 flex items-center gap-2 rounded-2xl border border-slate-800 bg-slate-950/80 px-4 py-3">
           <input
             type="tel"
-            inputMode="numeric"
+            data-dialer-input="true"
+            inputMode={showPad ? 'none' : 'numeric'}
+            readOnly={showPad}
             value={phone}
             onChange={(e) => setPhone(normalizePhone(e.target.value))}
+            onPaste={(e) => {
+              const pasted = normalizePhone(e.clipboardData.getData('text'));
+              if (pasted) {
+                e.preventDefault();
+                setPhone(pasted);
+              }
+            }}
             placeholder="Enter 10-digit number"
             maxLength={10}
             aria-label="10-digit phone number to call"
