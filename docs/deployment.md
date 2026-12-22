@@ -28,16 +28,18 @@ Because **Vercel Serverless Functions do not support persistent WebSocket connec
 
 ## 2. Deploy Frontend to Vercel
 
-In your Vercel dashboard (or with `vercel` CLI):
-1. Import this repository.
-2. Set **Root Directory** to `packages/web` (or configure monorepo build).
-   - **Build Command**: `npm run build`
-   - **Output Directory**: `dist`
-3. Add Environment Variable:
-   - `VITE_SIGNALING_URL` = `https://your-signaling-server-url`
-4. Deploy! `packages/web/vercel.json` handles SPA rewrites automatically.
+This repo already includes a root `vercel.json` configured for the monorepo (so `@voicecall/protocol` and `@voicecall/sdk` resolve properly during `npm install`).
 
-> Note: Since `packages/web/vite.config.ts` aliases `@voicecall/sdk` and `@voicecall/protocol` to their TypeScript sources, Vercel can build `packages/web` directly once workspace dependencies (`socket.io-client`, etc.) are installed.
+In your Vercel dashboard:
+1. Import `https://github.com/detox01-01/VoiceCall`.
+2. Leave **Root Directory** at the default (`.` / empty).
+3. Leave Build/Install/Output settings at default (`vercel.json` sets them automatically):
+   - **Install Command:** `npm install`
+   - **Build Command:** `npm run build`
+   - **Output Directory:** `packages/web/dist`
+4. Add Environment Variable (once your signaling server is hosted):
+   - `VITE_SIGNALING_URL` = `https://your-signaling-server-url`
+5. Click **Deploy**.
 
 ---
 
