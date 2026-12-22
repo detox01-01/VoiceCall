@@ -171,13 +171,60 @@ What you host on Vercel (`packages/web`) is **100% static files** (`index.html`,
 | **ID conflicts** | 1 active socket per `userId` | If two tabs connect with the exact same `userId`, the second is rejected until the first disconnects. |
 | **HTTPS requirement** | **Mandatory on phones** | Browsers block `getUserMedia` (mic) on non-HTTPS pages (except `localhost`). |
 
+## 8. What is TURN (and STUN)?
+
+When two players talk over the internet, **WebRTC** tries to send audio directly from device to device (peer-to-peer). Because home routers and mobile carrier networks hide devices behind firewalls/NATs, two helpers are used:
+
+- **STUN (Free, built-in default)**: Helps each device discover its own public IP address so the two devices can try connecting directly. Works great on the same Wi-Fi and many home networks.
+- **TURN (Relay server — needed for strict networks)**: When a direct peer-to-peer connection is blocked (common on **4G/5G mobile data ↔ Wi-Fi**, college/office Wi-Fi, or strict routers), **TURN** acts as a lightweight middleman relay that forwards the encrypted audio packets between both players.
+
+Without TURN:
+- Same Wi-Fi: works almost 100% of the time.
+- Mobile data ↔ Wi-Fi: works ~70–85% of the time (some calls connect silently or fail).
+
+With TURN (e.g., **Cloudflare Calls TURN**):
+- Works **~99% of the time** across any network worldwide.
+
+To enable TURN on the signaling server, set these environment variables in `packages/server/.env` (or in your host's dashboard):
+
+```env
+TURN_URL=turn:turn.cloudflare.com:3478?transport=udp,turn:turn.cloudflare.com:3478?transport=tcp
+TURN_USERNAME=your-turn-username
+TURN_CREDENTIAL=your-turn-credential
+```
+
+The signaling server automatically sends those credentials to every connected client—no frontend or game code changes needed.
+
 ---
 
-## 8. What is TURN? (Simple Explanation)
+## 9. Repository Structure & Quick Start (For Contributors / Self-Hosting)
 
-**TURN** (*Traversal Using Relays around NAT*) is a **backup relay server** for voice calls.
+If you clone this repo to run your own copy or inspect how it works:
 
-- **Normal call (no TURN needed):** Your phone and your friend's PC talk **directly to each other** (peer-to-peer). This is free, fast, and works great on the same Wi-Fi or open networks.
-- **Blocked call (TURN needed):** Sometimes a router, office/college Wi-Fi, or **4G/5G mobile carrier firewall (strict NAT)** blocks two devices from connecting directly. The call rings and says "connecting", but **no audio comes through**.
-- **How TURN fixes it:** Both devices send their encrypted audio through the TURN server in the middle, which forwards it to the other person—making calls work **~99% of the time** even across strict mobile data networks.
-- **When you need it:** Only add TURN credentials (`TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` in `packages/server/.env`) if you want reliable calling across **different networks (Wi-Fi ↔ 4G/5G)**. Cloudflare Calls TURN is a great option with generous free usage.
+```text
+VoiceCall/
+├── packages/
+│   ├── protocol/    # Shared TypeScript types, Socket event names, ID generators
+│   ├── sdk/         # Headless VoiceClient + single-file bundles (voicecall-sdk.js, voicecall-embed.js)
+│   ├── server/      # Node.js + Express + Socket.IO signaling & room server
+│   └── web/         # Standalone mobile-friendly voice chat website (React + Vite)
+├── examples/        # Minimal game integration example
+└── docs/            # Documentation (API reference, integration guide, deployment)
+```
+
+### Run Locally
+```bash
+git clone https://github.com/YOUR_USERNAME/VoiceCall.git
+cd VoiceCall
+npm install
+npm run dev
+```
+- Signaling server: `http://localhost:3001` (health check: `/api/health`)
+- Standalone website: `http://localhost:5173`
+- Rebuild single-file SDK bundles: `npm run build:sdk`
+
+### Test With a Phone Over HTTPS (`ngrok`)
+```bash
+ngrok http 5173
+```
+Open the `https://....ngrok-free.app` URL on both your PC and phone. One tunnel exposes both the site and the WebSocket signaling server automatically.
