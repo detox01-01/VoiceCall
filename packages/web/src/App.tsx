@@ -1,4 +1,4 @@
-import { Loader2 } from 'lucide-react';
+import { Bell, Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   VoiceClient,
@@ -20,6 +20,12 @@ import {
   stopCallKeepAlive,
   updateCallKeepAliveTitle,
 } from './utils/mobileCallKeepAlive';
+import {
+  disablePushNotifications,
+  enablePushNotifications,
+  getPushState,
+  type PushState,
+} from './utils/pushNotifications';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -96,6 +102,8 @@ export default function App() {
   const [pushToTalk, setPushToTalk] = useState(false);
   const [pttActive, setPttActive] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [pushState, setPushState] = useState<PushState>('disabled');
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
 
   const clientRef = useRef<VoiceClient | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -295,6 +303,38 @@ export default function App() {
     if (outcome === 'accepted') setInstallPrompt(null);
   };
 
+  useEffect(() => {
+    if (!selfUser) return;
+    void getPushState().then(setPushState);
+  }, [selfUser]);
+
+  const handleTogglePush = async (enable: boolean) => {
+    const serverUrl = (import.meta.env.VITE_SIGNALING_URL as string | undefined) || window.location.origin;
+    const token = (() => {
+      try {
+        return localStorage.getItem(SESSION_TOKEN_KEY) || '';
+      } catch {
+        return '';
+      }
+    })();
+    if (!token) return;
+
+    if (enable) {
+      const res = await enablePushNotifications(serverUrl, token);
+      if (res.ok) {
+        setPushState('enabled');
+        setPushBannerDismissed(true);
+        showToast('Call alerts enabled');
+      } else {
+        setErrorMsg(res.error || 'Could not enable call alerts.');
+        void getPushState().then(setPushState);
+      }
+    } else {
+      await disablePushNotifications(serverUrl, token);
+      setPushState('disabled');
+    }
+  };
+
   // Desktop Spacebar Push-to-Talk
   useEffect(() => {
     if (!pushToTalk || sessionMode === 'idle') return;
@@ -470,6 +510,32 @@ export default function App() {
           </div>
         )}
 
+        {pushState === 'disabled' && !pushBannerDismissed && sessionMode === 'idle' && (
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-100">
+            <div className="flex items-center gap-2.5">
+              <Bell className="h-4 w-4 shrink-0 text-emerald-400" />
+              <span>Get a notification when someone calls while VoiceCall is closed.</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleTogglePush(true)}
+                className="rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                Enable
+              </button>
+              <button
+                type="button"
+                onClick={() => setPushBannerDismissed(true)}
+                className="text-slate-400 hover:text-white"
+                aria-label="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
+
         <DialerView
           connected={connected}
           selfPhone={selfUser.userId}
@@ -546,6 +612,8 @@ export default function App() {
           noiseSuppression={noiseSuppression}
           autoGainControl={autoGainControl}
           pushToTalk={pushToTalk}
+          pushState={pushState}
+          onTogglePush={(enable) => void handleTogglePush(enable)}
           onDeviceChange={handleDeviceChange}
           onRefreshDevices={() => {
             clientRef.current?.listAudioInputs().then(setDevices).catch(() => {});

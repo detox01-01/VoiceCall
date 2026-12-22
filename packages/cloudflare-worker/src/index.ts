@@ -29,6 +29,8 @@ export interface Env {
   TURN_URL?: string;
   TURN_USERNAME?: string;
   TURN_CREDENTIAL?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_JWK?: string;
 }
 
 interface WireMessage {
@@ -115,6 +117,48 @@ async function hashPasscode(passcode: string, salt: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function derToRawEcdsaSig(sig: Uint8Array): Uint8Array {
+  // Web Crypto ECDSA on Workers returns IEEE P1363 raw 64-byte (r||s) signatures.
+  if (sig.length === 64) return sig;
+  return sig.slice(0, 64);
+}
+
+async function createVapidAuthHeader(endpoint: string, publicKey: string, privateJwkJson: string): Promise<string> {
+  const origin = new URL(endpoint).origin;
+  const header = bytesToBase64Url(new TextEncoder().encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const exp = Math.floor(Date.now() / 1000) + 12 * 60 * 60;
+  const payload = bytesToBase64Url(
+    new TextEncoder().encode(JSON.stringify({ aud: origin, exp, sub: 'mailto:voicecall@detox01-01.workers.dev' })),
+  );
+  const unsigned = `${header}.${payload}`;
+  const jwk = JSON.parse(privateJwkJson) as JsonWebKey;
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const sigBuf = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(unsigned));
+  const jwt = `${unsigned}.${bytesToBase64Url(derToRawEcdsaSig(new Uint8Array(sigBuf)))}`;
+  return `vapid t=${jwt}, k=${publicKey}`;
+}
+
+async function sendWebPushPing(endpoint: string, env: Env): Promise<number> {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return 0;
+  const authorization = await createVapidAuthHeader(endpoint, env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_JWK);
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: authorization,
+      TTL: '60',
+      Urgency: 'high',
+      'Content-Length': '0',
+    },
+  });
+  return res.status;
+}
+
 export class SignalingHub extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -134,6 +178,19 @@ export class SignalingHub extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS sessions (
         token TEXT PRIMARY KEY,
         phone TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        phone TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pending_pushes (
+        phone TEXT PRIMARY KEY,
+        from_name TEXT NOT NULL,
+        from_phone TEXT NOT NULL,
+        is_conference INTEGER NOT NULL,
+        call_id TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
     `);
@@ -159,11 +216,89 @@ export class SignalingHub extends DurableObject<Env> {
           ok: true,
           runtime: 'cloudflare-durable-object',
           authEnabled: true,
+          pushEnabled: Boolean(this.env.VAPID_PUBLIC_KEY && this.env.VAPID_PRIVATE_JWK),
           registeredAccounts: Number(totalRow?.count ?? 0),
           onlineUsers: registered.length,
           activeRooms: roomSet.size,
           turnConfigured: Boolean(this.env.TURN_URL?.trim()),
           timestamp: Date.now(),
+        },
+        { headers },
+      );
+    }
+
+    if (url.pathname === '/api/push/public-key' && request.method === 'GET') {
+      return Response.json(
+        {
+          ok: Boolean(this.env.VAPID_PUBLIC_KEY),
+          publicKey: this.env.VAPID_PUBLIC_KEY ?? '',
+        },
+        { headers },
+      );
+    }
+
+    if (url.pathname === '/api/push/subscribe' && request.method === 'POST') {
+      const body = (await request.json().catch(() => null)) as { authToken?: string; endpoint?: string } | null;
+      const user = this.getSessionUser(body?.authToken ?? '');
+      const endpoint = (body?.endpoint ?? '').trim();
+      if (!user || !endpoint.startsWith('https://')) {
+        return Response.json({ ok: false, error: 'Unauthorized or invalid endpoint.' }, { status: 400, headers });
+      }
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO push_subscriptions (endpoint, phone, updated_at) VALUES (?, ?, ?)',
+        endpoint,
+        user.phone,
+        Date.now(),
+      );
+      return Response.json({ ok: true }, { headers });
+    }
+
+    if (url.pathname === '/api/push/unsubscribe' && request.method === 'POST') {
+      const body = (await request.json().catch(() => null)) as { authToken?: string; endpoint?: string } | null;
+      const user = this.getSessionUser(body?.authToken ?? '');
+      if (!user) {
+        return Response.json({ ok: false, error: 'Unauthorized.' }, { status: 401, headers });
+      }
+      if (body?.endpoint) {
+        this.ctx.storage.sql.exec(
+          'DELETE FROM push_subscriptions WHERE endpoint = ? AND phone = ?',
+          body.endpoint.trim(),
+          user.phone,
+        );
+      } else {
+        this.ctx.storage.sql.exec('DELETE FROM push_subscriptions WHERE phone = ?', user.phone);
+      }
+      return Response.json({ ok: true }, { headers });
+    }
+
+    if (url.pathname === '/api/push/pending' && request.method === 'GET') {
+      const endpoint = (url.searchParams.get('endpoint') ?? '').trim();
+      if (!endpoint) return Response.json({ ok: false }, { status: 400, headers });
+      const sub = this.ctx.storage.sql
+        .exec('SELECT phone FROM push_subscriptions WHERE endpoint = ?', endpoint)
+        .toArray()[0] as { phone?: string } | undefined;
+      if (!sub?.phone) return Response.json({ ok: false }, { headers });
+      const row = this.ctx.storage.sql
+        .exec(
+          'SELECT phone, from_name, from_phone, is_conference, call_id, created_at FROM pending_pushes WHERE phone = ?',
+          sub.phone,
+        )
+        .toArray()[0] as
+        | { phone: string; from_name: string; from_phone: string; is_conference: number; call_id: string; created_at: number }
+        | undefined;
+      if (!row || Date.now() - Number(row.created_at) > 90_000) {
+        return Response.json({ ok: false }, { headers });
+      }
+      this.ctx.storage.sql.exec('DELETE FROM pending_pushes WHERE phone = ?', sub.phone);
+      return Response.json(
+        {
+          ok: true,
+          call: {
+            callId: row.call_id,
+            fromName: row.from_name,
+            fromPhone: row.from_phone,
+            isConference: Boolean(row.is_conference),
+          },
         },
         { headers },
       );
@@ -594,6 +729,38 @@ export class SignalingHub extends DurableObject<Env> {
     const callee = this.findByUserId(targetId);
     if (!callee) {
       const account = this.getUserRow(targetId);
+      if (account && this.env.VAPID_PUBLIC_KEY && this.env.VAPID_PRIVATE_JWK) {
+        const subs = this.ctx.storage.sql
+          .exec('SELECT endpoint FROM push_subscriptions WHERE phone = ?', targetId)
+          .toArray() as unknown as Array<{ endpoint: string }>;
+        if (subs.length > 0) {
+          const pushCallId = crypto.randomUUID();
+          this.ctx.storage.sql.exec(
+            'INSERT OR REPLACE INTO pending_pushes (phone, from_name, from_phone, is_conference, call_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            targetId,
+            caller.info.displayName,
+            caller.info.userId,
+            payload.roomId ? 1 : 0,
+            pushCallId,
+            Date.now(),
+          );
+          this.ctx.waitUntil(
+            Promise.allSettled(
+              subs.map(async ({ endpoint }) => {
+                const status = await sendWebPushPing(endpoint, this.env);
+                if (status === 404 || status === 410) {
+                  this.ctx.storage.sql.exec('DELETE FROM push_subscriptions WHERE endpoint = ?', endpoint);
+                }
+              }),
+            ),
+          );
+          reply({
+            ok: false,
+            error: `${account.name} (${targetId}) is offline — we sent a call notification to their phone.`,
+          });
+          return;
+        }
+      }
       reply({
         ok: false,
         error: account

@@ -1,4 +1,5 @@
-import { RefreshCw, Sliders, X } from 'lucide-react';
+import { Bell, RefreshCw, Sliders, X } from 'lucide-react';
+import type { PushState } from '../utils/pushNotifications';
 
 interface DeviceSettingsProps {
   devices: MediaDeviceInfo[];
@@ -7,6 +8,8 @@ interface DeviceSettingsProps {
   noiseSuppression: boolean;
   autoGainControl: boolean;
   pushToTalk: boolean;
+  pushState: PushState;
+  onTogglePush: (enable: boolean) => void;
   onDeviceChange: (deviceId: string) => void;
   onRefreshDevices: () => void;
   onToggleOption: (key: 'echoCancellation' | 'noiseSuppression' | 'autoGainControl', value: boolean) => void;
@@ -21,6 +24,8 @@ export function DeviceSettings({
   noiseSuppression,
   autoGainControl,
   pushToTalk,
+  pushState,
+  onTogglePush,
   onDeviceChange,
   onRefreshDevices,
   onToggleOption,
@@ -73,6 +78,34 @@ export function DeviceSettings({
         </div>
 
         <div className="space-y-2">
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3">
+            <div className="flex items-start gap-2.5">
+              <Bell className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+              <div>
+                <div className="text-sm font-medium text-white">Call Alerts (Closed / Locked)</div>
+                <div className="text-xs text-slate-400">
+                  {pushState === 'unsupported'
+                    ? 'On iPhone, add VoiceCall to Home Screen first to enable alerts.'
+                    : pushState === 'denied'
+                      ? 'Blocked in browser settings. Enable Notifications to get alerts.'
+                      : 'Sends one clean notification when someone calls while offline.'}
+                </div>
+              </div>
+            </div>
+            {pushState !== 'unsupported' && pushState !== 'denied' && (
+              <button
+                type="button"
+                onClick={() => onTogglePush(pushState !== 'enabled')}
+                className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  pushState === 'enabled'
+                    ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/35 hover:bg-emerald-500/25'
+                    : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                }`}
+              >
+                {pushState === 'enabled' ? 'On' : 'Enable'}
+              </button>
+            )}
+          </div>
           <ToggleRow
             label="Push-to-Talk Mode"
             description="Hold Space (PC) or Hold button (phone) to speak."
