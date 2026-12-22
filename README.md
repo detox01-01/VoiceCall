@@ -38,4 +38,8 @@ See [docs/deployment.md](docs/deployment.md) for deploying the frontend to **Ver
 
 ## Reuse in Future Games
 
-See [docs/game-integration.md](docs/game-integration.md) and [examples/mini-game-demo/demo.ts](examples/mini-game-demo/demo.ts).
+- **Full API & Limits Manual (send this to friends):** [docs/api-reference.md](docs/api-reference.md)
+- **Short Game Integration Guide:** [docs/game-integration.md](docs/game-integration.md)
+- **Example:** [examples/mini-game-demo/demo.ts](examples/mini-game-demo/demo.ts)
+
+**GitHub Repository:** https://github.com/detox01-01/VoiceCall
