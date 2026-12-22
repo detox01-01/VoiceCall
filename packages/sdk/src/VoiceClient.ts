@@ -50,6 +50,9 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
 
   private muted = false;
   private deafened = false;
+  private manuallyDisconnected = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
 
   constructor(options: VoiceClientOptions = {}) {
     super();
@@ -110,11 +113,59 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
 
   /** Opens WebSocket connection only (used by auth screen before login). */
   async connectSocket(): Promise<void> {
+    this.manuallyDisconnected = false;
     if (this.socket?.connected) return;
+    if (this.socket) {
+      this.socket.disconnect();
+      this.socket = null;
+    }
     const serverUrl = this.options.serverUrl || window.location.origin;
     this.socket = new WsTransport(serverUrl);
     this.bindSocketEvents(this.socket);
     await this.socket.connect();
+    this.reconnectAttempts = 0;
+  }
+
+  /** Re-establish signaling connection if suspended by mobile screen lock or network switch. */
+  async reconnectNow(): Promise<void> {
+    if (this.manuallyDisconnected || this.socket?.connected) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (!this.options.authToken && !this.selfUser) return;
+
+    try {
+      await this.connectSocket();
+      await this.register();
+
+      // If we were in an active call/room when the phone locked, seamlessly rejoin & re-sync
+      if (this.activeRoomId && this.mode !== 'idle') {
+        this.socket?.emit(SocketEvents.ROOM_JOIN, { roomId: this.activeRoomId }, async (raw) => {
+          const ack = raw as RoomJoinAck;
+          if (ack?.ok && ack.peers) {
+            for (const peer of ack.peers) {
+              this.upsertParticipant(peer);
+              await this.peerManager.createOffer(peer.userId);
+            }
+          }
+          this.broadcastAudioState();
+        });
+      }
+      await this.audio.unlockAudio();
+    } catch {
+      this.scheduleReconnect();
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.manuallyDisconnected || this.reconnectTimer) return;
+    if (!this.options.authToken && !this.selfUser) return;
+    const delay = Math.min(15000, 1000 * Math.pow(1.6, this.reconnectAttempts++));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.reconnectNow();
+    }, delay);
   }
 
   /** Check if a 10-digit phone number is already registered. */
@@ -228,6 +279,11 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
   }
 
   disconnect(): void {
+    this.manuallyDisconnected = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.leave();
     this.socket?.disconnect();
     this.socket = null;
@@ -539,7 +595,11 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
 
   private bindSocketEvents(socket: WsTransport): void {
     socket.on('disconnect', (raw) => {
-      this.emit('disconnected', { reason: String(raw ?? 'connection_closed') });
+      const reason = String(raw ?? 'connection_closed');
+      this.emit('disconnected', { reason });
+      if (!this.manuallyDisconnected && reason !== 'client_disconnect' && reason !== 'replaced_by_new_session') {
+        this.scheduleReconnect();
+      }
     });
 
     socket.on(SocketEvents.ONLINE_COUNT, (raw) => {

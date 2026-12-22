@@ -14,6 +14,17 @@ import { DialerView, type RecentCall } from './components/DialerView';
 import { ActiveCallView } from './components/ActiveCallView';
 import { IncomingCallModal } from './components/IncomingCallModal';
 import { DeviceSettings } from './components/DeviceSettings';
+import {
+  acquireWakeLock,
+  startCallKeepAlive,
+  stopCallKeepAlive,
+  updateCallKeepAliveTitle,
+} from './utils/mobileCallKeepAlive';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 const SESSION_TOKEN_KEY = 'voicecall_session_token';
 const RECENT_CALLS_KEY = 'voicecall_recent_calls';
@@ -84,6 +95,7 @@ export default function App() {
   const [autoGainControl, setAutoGainControl] = useState(true);
   const [pushToTalk, setPushToTalk] = useState(false);
   const [pttActive, setPttActive] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const clientRef = useRef<VoiceClient | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -223,6 +235,65 @@ export default function App() {
       client.disconnect();
     };
   }, [addRecentCall, showToast]);
+
+  // Mobile wake lock, audio recovery, and WebSocket auto-reconnect when screen turns back on
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void acquireWakeLock();
+        void clientRef.current?.unlockAudio();
+        void clientRef.current?.reconnectNow();
+      }
+    };
+    const onOnline = () => {
+      void clientRef.current?.reconnectNow();
+    };
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setInstallPrompt(null);
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  // Activate Screen Wake Lock + Media Session while in a call so screen lock doesn't kill audio
+  useEffect(() => {
+    if (sessionMode === 'idle') {
+      stopCallKeepAlive();
+      return;
+    }
+
+    const title =
+      participants.length > 1
+        ? `Conference Call (${participants.length + 1} people)`
+        : participants[0]?.displayName || remotePeer?.displayName || 'Active Voice Call';
+
+    startCallKeepAlive(title, () => clientRef.current?.leave());
+    updateCallKeepAliveTitle(title);
+
+    return () => {
+      stopCallKeepAlive();
+    };
+  }, [sessionMode, participants.length, participants[0]?.displayName, remotePeer?.displayName]);
+
+  const handleInstallApp = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const { outcome } = await installPrompt.userChoice;
+    if (outcome === 'accepted') setInstallPrompt(null);
+  };
 
   // Desktop Spacebar Push-to-Talk
   useEffect(() => {
@@ -380,6 +451,8 @@ export default function App() {
           user={selfUser}
           connected={connected}
           onlineCount={onlineCount}
+          canInstall={Boolean(installPrompt)}
+          onInstall={handleInstallApp}
           onOpenSettings={() => setSettingsOpen(true)}
           onLogout={handleLogout}
         />
