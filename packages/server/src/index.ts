@@ -3,31 +3,34 @@ import express from 'express';
 import cors from 'cors';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { Server } from 'socket.io';
+import { WebSocketServer, WebSocket } from 'ws';
 import {
   SocketEvents,
   generateShortId,
   normalizeId,
   type IceServerConfig,
   type RegisterPayload,
-  type RegisterAck,
   type CallInvitePayload,
-  type CallInviteAck,
   type CallRespondPayload,
   type RoomJoinPayload,
-  type RoomJoinAck,
   type RoomLeavePayload,
   type PeerStatePayload,
   type RtcOfferPayload,
   type RtcAnswerPayload,
   type RtcIceCandidatePayload,
-  type LookupUserAck,
 } from '@voicecall/protocol';
 import { UserRegistry } from './userRegistry.js';
 import { RoomManager } from './roomManager.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const CORS_ORIGIN = process.env.CORS_ORIGIN ?? '*';
+
+interface WireMessage {
+  t: 'emit';
+  e: string;
+  d?: unknown;
+  id?: number;
+}
 
 function buildIceServers(): IceServerConfig[] {
   const servers: IceServerConfig[] = [
@@ -65,6 +68,7 @@ interface PendingCall {
 const users = new UserRegistry();
 const rooms = new RoomManager();
 const calls = new Map<string, PendingCall>();
+const sockets = new Map<string, WebSocket>();
 
 const app = express();
 app.use(
@@ -78,6 +82,7 @@ app.use(express.json());
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
+    runtime: 'node-ws',
     onlineUsers: users.count(),
     activeRooms: rooms.countRooms(),
     turnConfigured: Boolean(process.env.TURN_URL?.trim()),
@@ -86,279 +91,288 @@ app.get('/api/health', (_req, res) => {
 });
 
 const server = http.createServer(app);
-const io = new Server(server, {
-  cors: {
-    origin: CORS_ORIGIN === '*' ? true : CORS_ORIGIN.split(',').map((s) => s.trim()),
-    methods: ['GET', 'POST'],
-  },
-});
+const wss = new WebSocketServer({ server, path: '/ws' });
 
-function broadcastOnlineCount() {
-  io.emit(SocketEvents.ONLINE_COUNT, { count: users.count() });
+function sendJson(ws: WebSocket | undefined, payload: unknown): void {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify(payload));
 }
 
-io.on('connection', (socket) => {
-  socket.on(SocketEvents.REGISTER, (payload: RegisterPayload, ack?: (res: RegisterAck) => void) => {
-    const requestedId = payload?.userId ? normalizeId(payload.userId) : '';
-    const userId = requestedId || generateShortId();
+function emitTo(socketId: string | undefined, event: string, data: unknown): void {
+  if (!socketId) return;
+  sendJson(sockets.get(socketId), { t: 'event', e: event, d: data });
+}
 
-    const existing = users.getByUserId(userId);
-    if (existing && existing.socketId !== socket.id) {
-      ack?.({
-        ok: false,
-        error: `User ID "${userId}" is already connected. Try another ID.`,
-      });
+function emitToRoom(roomId: string, event: string, data: unknown, excludeSocketId?: string): void {
+  for (const memberId of rooms.getMembers(roomId)) {
+    const member = users.getByUserId(memberId);
+    if (!member || member.socketId === excludeSocketId) continue;
+    emitTo(member.socketId, event, data);
+  }
+}
+
+function broadcastOnlineCount(): void {
+  const count = users.count();
+  for (const ws of sockets.values()) {
+    sendJson(ws, { t: 'event', e: SocketEvents.ONLINE_COUNT, d: { count } });
+  }
+}
+
+wss.on('connection', (ws) => {
+  const socketId = crypto.randomUUID();
+  sockets.set(socketId, ws);
+
+  ws.on('message', (raw) => {
+    const text = raw.toString();
+    if (text === 'ping') {
+      if (ws.readyState === WebSocket.OPEN) ws.send('pong');
       return;
     }
 
-    const displayName = (payload?.displayName ?? '').trim().slice(0, 32) || userId;
-    const gameId = (payload?.gameId ?? 'standalone').trim().slice(0, 48) || 'standalone';
+    let msg: WireMessage;
+    try {
+      msg = JSON.parse(text) as WireMessage;
+    } catch {
+      return;
+    }
+    if (msg.t !== 'emit' || typeof msg.e !== 'string') return;
 
-    const record = users.register(socket.id, {
-      userId,
-      displayName,
-      gameId,
-      muted: false,
-      deafened: false,
-    });
+    const reply = (data: unknown) => {
+      if (typeof msg.id === 'number') {
+        sendJson(ws, { t: 'ack', id: msg.id, d: data });
+      }
+    };
 
-    broadcastOnlineCount();
+    switch (msg.e) {
+      case SocketEvents.REGISTER: {
+        const payload = (msg.d ?? {}) as RegisterPayload;
+        const requestedId = payload.userId ? normalizeId(payload.userId) : '';
+        const userId = requestedId || generateShortId();
 
-    ack?.({
-      ok: true,
-      user: record.info,
-      iceServers: buildIceServers(),
-    });
+        const existing = users.getByUserId(userId);
+        if (existing && existing.socketId !== socketId) {
+          reply({
+            ok: false,
+            error: `User ID "${userId}" is already connected. Try another ID.`,
+          });
+          return;
+        }
+
+        const displayName = (payload.displayName ?? '').trim().slice(0, 32) || userId;
+        const gameId = (payload.gameId ?? 'standalone').trim().slice(0, 48) || 'standalone';
+
+        const record = users.register(socketId, {
+          userId,
+          displayName,
+          gameId,
+          muted: false,
+          deafened: false,
+        });
+
+        broadcastOnlineCount();
+        reply({ ok: true, user: record.info, iceServers: buildIceServers() });
+        break;
+      }
+
+      case SocketEvents.USER_LOOKUP: {
+        const target = users.getByUserId(normalizeId(String(msg.d ?? '')));
+        reply({ ok: true, online: Boolean(target), user: target?.info });
+        break;
+      }
+
+      case SocketEvents.CALL_INVITE: {
+        const caller = users.getBySocketId(socketId);
+        if (!caller) {
+          reply({ ok: false, error: 'Not registered yet.' });
+          return;
+        }
+        const payload = (msg.d ?? {}) as CallInvitePayload;
+        const targetId = normalizeId(payload.targetUserId ?? '');
+        if (!targetId) {
+          reply({ ok: false, error: 'Please enter a valid User ID.' });
+          return;
+        }
+        if (targetId === caller.info.userId) {
+          reply({ ok: false, error: 'You cannot call yourself.' });
+          return;
+        }
+        const callee = users.getByUserId(targetId);
+        if (!callee) {
+          reply({ ok: false, error: `User "${targetId}" is offline or not found.` });
+          return;
+        }
+
+        const callId = crypto.randomUUID();
+        const roomId = `CALL-${callId.slice(0, 8).toUpperCase()}`;
+        calls.set(callId, {
+          callId,
+          roomId,
+          callerId: caller.info.userId,
+          calleeId: callee.info.userId,
+          accepted: false,
+        });
+
+        emitTo(callee.socketId, SocketEvents.CALL_INCOMING, {
+          callId,
+          roomId,
+          from: caller.info,
+        });
+        reply({ ok: true, callId, roomId });
+        break;
+      }
+
+      case SocketEvents.CALL_ACCEPT: {
+        const payload = (msg.d ?? {}) as CallRespondPayload;
+        const callee = users.getBySocketId(socketId);
+        const call = calls.get(payload.callId);
+        if (!callee || !call || call.calleeId !== callee.info.userId) return;
+
+        const caller = users.getByUserId(call.callerId);
+        if (!caller) {
+          emitTo(socketId, SocketEvents.CALL_ENDED, { callId: call.callId, reason: 'offline' });
+          calls.delete(call.callId);
+          return;
+        }
+
+        call.accepted = true;
+        emitTo(caller.socketId, SocketEvents.CALL_ACCEPTED, {
+          callId: call.callId,
+          roomId: call.roomId,
+          peer: callee.info,
+        });
+        break;
+      }
+
+      case SocketEvents.CALL_DECLINE: {
+        const payload = (msg.d ?? {}) as CallRespondPayload;
+        const callee = users.getBySocketId(socketId);
+        const call = calls.get(payload.callId);
+        if (!callee || !call) return;
+
+        const caller = users.getByUserId(call.callerId);
+        if (caller) {
+          emitTo(caller.socketId, SocketEvents.CALL_ENDED, {
+            callId: call.callId,
+            reason: 'declined',
+            byUserId: callee.info.userId,
+          });
+        }
+        calls.delete(call.callId);
+        break;
+      }
+
+      case SocketEvents.CALL_HANGUP: {
+        const payload = (msg.d ?? {}) as CallRespondPayload;
+        const actor = users.getBySocketId(socketId);
+        const call = calls.get(payload.callId);
+        if (!actor || !call) return;
+
+        const otherId = actor.info.userId === call.callerId ? call.calleeId : call.callerId;
+        const other = users.getByUserId(otherId);
+        if (other) {
+          emitTo(other.socketId, SocketEvents.CALL_ENDED, {
+            callId: call.callId,
+            reason: call.accepted ? 'hangup' : 'cancelled',
+            byUserId: actor.info.userId,
+          });
+        }
+        calls.delete(call.callId);
+        break;
+      }
+
+      case SocketEvents.ROOM_JOIN: {
+        const payload = (msg.d ?? {}) as RoomJoinPayload;
+        const user = users.getBySocketId(socketId);
+        if (!user) {
+          reply({ ok: false, error: 'Not registered yet.' });
+          return;
+        }
+        const roomId = normalizeId(payload.roomId ?? '');
+        if (!roomId) {
+          reply({ ok: false, error: 'Please enter a valid Room ID.' });
+          return;
+        }
+
+        rooms.join(roomId, user.info.userId);
+        const existingPeers = rooms.getPeersInfo(
+          roomId,
+          user.info.userId,
+          (id) => users.getByUserId(id)?.info,
+        );
+        emitToRoom(roomId, SocketEvents.ROOM_PEER_JOINED, { roomId, peer: user.info }, socketId);
+        reply({ ok: true, roomId, peers: existingPeers });
+        break;
+      }
+
+      case SocketEvents.ROOM_LEAVE: {
+        const payload = (msg.d ?? {}) as RoomLeavePayload;
+        const user = users.getBySocketId(socketId);
+        if (!user) return;
+        const roomId = normalizeId(payload.roomId ?? '');
+        if (!roomId) return;
+
+        rooms.leave(roomId, user.info.userId);
+        emitToRoom(roomId, SocketEvents.ROOM_PEER_LEFT, { roomId, userId: user.info.userId });
+        break;
+      }
+
+      case SocketEvents.PEER_STATE: {
+        const payload = (msg.d ?? {}) as PeerStatePayload;
+        const updated = users.updateState(socketId, Boolean(payload.muted), Boolean(payload.deafened));
+        if (!updated) return;
+        const roomId = normalizeId(payload.roomId ?? '');
+        if (!roomId) return;
+
+        emitToRoom(
+          roomId,
+          SocketEvents.PEER_STATE_CHANGED,
+          {
+            roomId,
+            userId: updated.info.userId,
+            muted: updated.info.muted,
+            deafened: updated.info.deafened,
+          },
+          socketId,
+        );
+        break;
+      }
+
+      case SocketEvents.RTC_OFFER:
+      case SocketEvents.RTC_ANSWER:
+      case SocketEvents.RTC_ICE_CANDIDATE: {
+        const payload = (msg.d ?? {}) as RtcOfferPayload | RtcAnswerPayload | RtcIceCandidatePayload;
+        const from = users.getBySocketId(socketId);
+        const to = users.getByUserId(normalizeId(payload.toUserId ?? ''));
+        if (!from || !to) return;
+
+        const out: Record<string, unknown> = {
+          fromUserId: from.info.userId,
+          roomId: normalizeId(payload.roomId),
+        };
+        if ('sdp' in payload) out.sdp = payload.sdp;
+        if ('candidate' in payload) out.candidate = payload.candidate;
+        emitTo(to.socketId, msg.e, out);
+        break;
+      }
+    }
   });
 
-  socket.on(SocketEvents.USER_LOOKUP, (rawId: string, ack?: (res: LookupUserAck) => void) => {
-    const userId = normalizeId(String(rawId ?? ''));
-    const target = users.getByUserId(userId);
-    ack?.({
-      ok: true,
-      online: Boolean(target),
-      user: target?.info,
-    });
-  });
-
-  // 1-on-1 Call Signaling
-  socket.on(SocketEvents.CALL_INVITE, (payload: CallInvitePayload, ack?: (res: CallInviteAck) => void) => {
-    const caller = users.getBySocketId(socket.id);
-    if (!caller) {
-      ack?.({ ok: false, error: 'Not registered yet.' });
-      return;
-    }
-
-    const targetId = normalizeId(payload?.targetUserId ?? '');
-    if (!targetId) {
-      ack?.({ ok: false, error: 'Please enter a valid User ID.' });
-      return;
-    }
-    if (targetId === caller.info.userId) {
-      ack?.({ ok: false, error: 'You cannot call yourself.' });
-      return;
-    }
-
-    const callee = users.getByUserId(targetId);
-    if (!callee) {
-      ack?.({ ok: false, error: `User "${targetId}" is offline or not found.` });
-      return;
-    }
-
-    const callId = crypto.randomUUID();
-    const roomId = `CALL-${callId.slice(0, 8).toUpperCase()}`;
-
-    calls.set(callId, {
-      callId,
-      roomId,
-      callerId: caller.info.userId,
-      calleeId: callee.info.userId,
-      accepted: false,
-    });
-
-    io.to(callee.socketId).emit(SocketEvents.CALL_INCOMING, {
-      callId,
-      roomId,
-      from: caller.info,
-    });
-
-    ack?.({ ok: true, callId, roomId });
-  });
-
-  socket.on(SocketEvents.CALL_ACCEPT, (payload: CallRespondPayload) => {
-    const callee = users.getBySocketId(socket.id);
-    const call = calls.get(payload?.callId);
-    if (!callee || !call || call.calleeId !== callee.info.userId) return;
-
-    const caller = users.getByUserId(call.callerId);
-    if (!caller) {
-      io.to(socket.id).emit(SocketEvents.CALL_ENDED, {
-        callId: call.callId,
-        reason: 'offline',
-      });
-      calls.delete(call.callId);
-      return;
-    }
-
-    call.accepted = true;
-
-    io.to(caller.socketId).emit(SocketEvents.CALL_ACCEPTED, {
-      callId: call.callId,
-      roomId: call.roomId,
-      peer: callee.info,
-    });
-  });
-
-  socket.on(SocketEvents.CALL_DECLINE, (payload: CallRespondPayload) => {
-    const callee = users.getBySocketId(socket.id);
-    const call = calls.get(payload?.callId);
-    if (!callee || !call) return;
-
-    const caller = users.getByUserId(call.callerId);
-    if (caller) {
-      io.to(caller.socketId).emit(SocketEvents.CALL_ENDED, {
-        callId: call.callId,
-        reason: 'declined',
-        byUserId: callee.info.userId,
-      });
-    }
-    calls.delete(call.callId);
-  });
-
-  socket.on(SocketEvents.CALL_HANGUP, (payload: CallRespondPayload) => {
-    const actor = users.getBySocketId(socket.id);
-    const call = calls.get(payload?.callId);
-    if (!actor || !call) return;
-
-    const otherId = actor.info.userId === call.callerId ? call.calleeId : call.callerId;
-    const other = users.getByUserId(otherId);
-    if (other) {
-      io.to(other.socketId).emit(SocketEvents.CALL_ENDED, {
-        callId: call.callId,
-        reason: call.accepted ? 'hangup' : 'cancelled',
-        byUserId: actor.info.userId,
-      });
-    }
-    calls.delete(call.callId);
-  });
-
-  // Squad / Conference Rooms
-  socket.on(SocketEvents.ROOM_JOIN, (payload: RoomJoinPayload, ack?: (res: RoomJoinAck) => void) => {
-    const user = users.getBySocketId(socket.id);
-    if (!user) {
-      ack?.({ ok: false, error: 'Not registered yet.' });
-      return;
-    }
-
-    const roomId = normalizeId(payload?.roomId ?? '');
-    if (!roomId) {
-      ack?.({ ok: false, error: 'Please enter a valid Room ID.' });
-      return;
-    }
-
-    rooms.join(roomId, user.info.userId);
-    socket.join(roomId);
-
-    const existingPeers = rooms.getPeersInfo(
-      roomId,
-      user.info.userId,
-      (id) => users.getByUserId(id)?.info,
-    );
-
-    socket.to(roomId).emit(SocketEvents.ROOM_PEER_JOINED, {
-      roomId,
-      peer: user.info,
-    });
-
-    ack?.({ ok: true, roomId, peers: existingPeers });
-  });
-
-  socket.on(SocketEvents.ROOM_LEAVE, (payload: RoomLeavePayload) => {
-    const user = users.getBySocketId(socket.id);
+  ws.on('close', () => {
+    sockets.delete(socketId);
+    const user = users.unregisterBySocketId(socketId);
     if (!user) return;
-    const roomId = normalizeId(payload?.roomId ?? '');
-    if (!roomId) return;
 
-    rooms.leave(roomId, user.info.userId);
-    socket.leave(roomId);
-    socket.to(roomId).emit(SocketEvents.ROOM_PEER_LEFT, {
-      roomId,
-      userId: user.info.userId,
-    });
-  });
-
-  socket.on(SocketEvents.PEER_STATE, (payload: PeerStatePayload) => {
-    const updated = users.updateState(socket.id, Boolean(payload?.muted), Boolean(payload?.deafened));
-    if (!updated) return;
-    const roomId = normalizeId(payload?.roomId ?? '');
-    if (!roomId) return;
-
-    socket.to(roomId).emit(SocketEvents.PEER_STATE_CHANGED, {
-      roomId,
-      userId: updated.info.userId,
-      muted: updated.info.muted,
-      deafened: updated.info.deafened,
-    });
-  });
-
-  // WebRTC Signaling Relay
-  socket.on(SocketEvents.RTC_OFFER, (payload: RtcOfferPayload) => {
-    const from = users.getBySocketId(socket.id);
-    const to = users.getByUserId(normalizeId(payload?.toUserId ?? ''));
-    if (!from || !to) return;
-
-    io.to(to.socketId).emit(SocketEvents.RTC_OFFER, {
-      fromUserId: from.info.userId,
-      roomId: normalizeId(payload.roomId),
-      sdp: payload.sdp,
-    });
-  });
-
-  socket.on(SocketEvents.RTC_ANSWER, (payload: RtcAnswerPayload) => {
-    const from = users.getBySocketId(socket.id);
-    const to = users.getByUserId(normalizeId(payload?.toUserId ?? ''));
-    if (!from || !to) return;
-
-    io.to(to.socketId).emit(SocketEvents.RTC_ANSWER, {
-      fromUserId: from.info.userId,
-      roomId: normalizeId(payload.roomId),
-      sdp: payload.sdp,
-    });
-  });
-
-  socket.on(SocketEvents.RTC_ICE_CANDIDATE, (payload: RtcIceCandidatePayload) => {
-    const from = users.getBySocketId(socket.id);
-    const to = users.getByUserId(normalizeId(payload?.toUserId ?? ''));
-    if (!from || !to) return;
-
-    io.to(to.socketId).emit(SocketEvents.RTC_ICE_CANDIDATE, {
-      fromUserId: from.info.userId,
-      roomId: normalizeId(payload.roomId),
-      candidate: payload.candidate,
-    });
-  });
-
-  // Cleanup on disconnect
-  socket.on('disconnect', () => {
-    const user = users.unregisterBySocketId(socket.id);
-    if (!user) return;
-
-    // Leave all rooms
     const leftRooms = rooms.leaveAll(user.info.userId);
     for (const roomId of leftRooms) {
-      io.to(roomId).emit(SocketEvents.ROOM_PEER_LEFT, {
-        roomId,
-        userId: user.info.userId,
-      });
+      emitToRoom(roomId, SocketEvents.ROOM_PEER_LEFT, { roomId, userId: user.info.userId });
     }
 
-    // End any active/pending calls involving this user
     for (const [callId, call] of calls.entries()) {
       if (call.callerId === user.info.userId || call.calleeId === user.info.userId) {
         const otherId = call.callerId === user.info.userId ? call.calleeId : call.callerId;
         const other = users.getByUserId(otherId);
         if (other) {
-          io.to(other.socketId).emit(SocketEvents.CALL_ENDED, {
+          emitTo(other.socketId, SocketEvents.CALL_ENDED, {
             callId,
             reason: 'offline',
             byUserId: user.info.userId,
@@ -373,6 +387,6 @@ io.on('connection', (socket) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[VoiceCall Server] listening on http://localhost:${PORT}`);
+  console.log(`[VoiceCall Server] listening on http://localhost:${PORT} (WebSocket at /ws)`);
   console.log(`[VoiceCall Server] TURN configured: ${Boolean(process.env.TURN_URL?.trim())}`);
 });

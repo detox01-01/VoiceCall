@@ -1,4 +1,3 @@
-import { io, type Socket } from 'socket.io-client';
 import {
   SocketEvents,
   normalizeId,
@@ -21,6 +20,7 @@ import {
 import { EventEmitter } from './EventEmitter.js';
 import { AudioController, type AudioOptions } from './AudioController.js';
 import { PeerManager } from './PeerManager.js';
+import { WsTransport } from './WsTransport.js';
 import type {
   ParticipantState,
   SessionMode,
@@ -30,7 +30,7 @@ import type {
 
 export class VoiceClient extends EventEmitter<VoiceClientEvents> {
   private options: VoiceClientOptions;
-  private socket: Socket | null = null;
+  private socket: WsTransport | null = null;
   private audio: AudioController;
   private peerManager: PeerManager;
 
@@ -112,26 +112,9 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
 
     const serverUrl = this.options.serverUrl || window.location.origin;
 
-    this.socket = io(serverUrl, {
-      transports: ['websocket', 'polling'],
-      autoConnect: true,
-    });
-
+    this.socket = new WsTransport(serverUrl);
     this.bindSocketEvents(this.socket);
-
-    await new Promise<void>((resolve, reject) => {
-      if (!this.socket) return reject(new Error('Socket init failed'));
-      const onConnect = () => {
-        this.socket?.off('connect_error', onErr);
-        resolve();
-      };
-      const onErr = (err: Error) => {
-        this.socket?.off('connect', onConnect);
-        reject(err);
-      };
-      this.socket.once('connect', onConnect);
-      this.socket.once('connect_error', onErr);
-    });
+    await this.socket.connect();
 
     return this.register();
   }
@@ -147,7 +130,8 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
           displayName: this.options.displayName,
           gameId: this.options.gameId,
         },
-        (ack: RegisterAck) => {
+        (raw) => {
+          const ack = raw as RegisterAck;
           if (!ack?.ok || !ack.user) {
             const message = ack?.error || 'Failed to register user ID.';
             this.emit('error', { message });
@@ -193,7 +177,8 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
   async lookupUser(userId: string): Promise<LookupUserAck> {
     if (!this.socket?.connected) throw new Error('Not connected.');
     return new Promise((resolve) => {
-      this.socket!.emit(SocketEvents.USER_LOOKUP, normalizeId(userId), (ack: LookupUserAck) => {
+      this.socket!.emit(SocketEvents.USER_LOOKUP, normalizeId(userId), (raw) => {
+        const ack = raw as LookupUserAck;
         resolve(ack ?? { ok: false, online: false });
       });
     });
@@ -217,7 +202,8 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
       this.socket!.emit(
         SocketEvents.CALL_INVITE,
         { targetUserId: normalizeId(targetUserId) },
-        (ack: CallInviteAck) => {
+        (raw) => {
+          const ack = raw as CallInviteAck;
           if (!ack?.ok || !ack.callId || !ack.roomId) {
             const message = ack?.error || 'Could not start call.';
             this.audio.stopLocalStream();
@@ -251,7 +237,8 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
     this.setMode('call');
 
     this.socket.emit(SocketEvents.CALL_ACCEPT, { callId: call.callId });
-    this.socket.emit(SocketEvents.ROOM_JOIN, { roomId: call.roomId }, async (ack: RoomJoinAck) => {
+    this.socket.emit(SocketEvents.ROOM_JOIN, { roomId: call.roomId }, async (raw) => {
+      const ack = raw as RoomJoinAck;
       if (ack?.ok && ack.peers) {
         for (const peer of ack.peers) {
           this.upsertParticipant(peer);
@@ -279,7 +266,8 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
     this.peerManager.setLocalStream(stream);
 
     return new Promise((resolve, reject) => {
-      this.socket!.emit(SocketEvents.ROOM_JOIN, { roomId: normalized }, async (ack: RoomJoinAck) => {
+      this.socket!.emit(SocketEvents.ROOM_JOIN, { roomId: normalized }, async (raw) => {
+        const ack = raw as RoomJoinAck;
         if (!ack?.ok || !ack.roomId) {
           const message = ack?.error || 'Failed to join room.';
           this.audio.stopLocalStream();
@@ -412,16 +400,17 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
     this.emit('participantsChanged', this.getParticipants());
   }
 
-  private bindSocketEvents(socket: Socket): void {
-    socket.on('disconnect', (reason) => {
-      this.emit('disconnected', { reason });
+  private bindSocketEvents(socket: WsTransport): void {
+    socket.on('disconnect', (raw) => {
+      this.emit('disconnected', { reason: String(raw ?? 'connection_closed') });
     });
 
-    socket.on(SocketEvents.ONLINE_COUNT, (payload: { count: number }) => {
-      this.emit('onlineCount', payload);
+    socket.on(SocketEvents.ONLINE_COUNT, (raw) => {
+      this.emit('onlineCount', raw as { count: number });
     });
 
-    socket.on(SocketEvents.CALL_INCOMING, (call: IncomingCallEvent) => {
+    socket.on(SocketEvents.CALL_INCOMING, (raw) => {
+      const call = raw as IncomingCallEvent;
       this.emit('incomingCall', {
         ...call,
         accept: () => this.acceptIncomingCall(call),
@@ -429,14 +418,16 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
       });
     });
 
-    socket.on(SocketEvents.CALL_ACCEPTED, async (event: CallAcceptedEvent) => {
+    socket.on(SocketEvents.CALL_ACCEPTED, async (raw) => {
+      const event = raw as CallAcceptedEvent;
       if (event.callId !== this.activeCallId) return;
       this.activeRoomId = event.roomId;
       this.remoteCallPeer = event.peer;
       this.upsertParticipant(event.peer);
       this.setMode('call');
 
-      socket.emit(SocketEvents.ROOM_JOIN, { roomId: event.roomId }, async (ack: RoomJoinAck) => {
+      socket.emit(SocketEvents.ROOM_JOIN, { roomId: event.roomId }, async (ackRaw) => {
+        const ack = ackRaw as RoomJoinAck;
         if (ack?.ok && ack.peers) {
           for (const peer of ack.peers) {
             this.upsertParticipant(peer);
@@ -446,7 +437,8 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
       });
     });
 
-    socket.on(SocketEvents.CALL_ENDED, (event: CallEndedEvent) => {
+    socket.on(SocketEvents.CALL_ENDED, (raw) => {
+      const event = raw as CallEndedEvent;
       if (event.callId === this.activeCallId) {
         this.emit('callEnded', event);
         this.activeCallId = null;
@@ -454,17 +446,20 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
       }
     });
 
-    socket.on(SocketEvents.ROOM_PEER_JOINED, (event: RoomPeerJoinedEvent) => {
+    socket.on(SocketEvents.ROOM_PEER_JOINED, (raw) => {
+      const event = raw as RoomPeerJoinedEvent;
       if (event.roomId !== this.activeRoomId) return;
       this.upsertParticipant(event.peer);
     });
 
-    socket.on(SocketEvents.ROOM_PEER_LEFT, (event: RoomPeerLeftEvent) => {
+    socket.on(SocketEvents.ROOM_PEER_LEFT, (raw) => {
+      const event = raw as RoomPeerLeftEvent;
       if (event.roomId !== this.activeRoomId) return;
       this.removeParticipant(event.userId);
     });
 
-    socket.on(SocketEvents.PEER_STATE_CHANGED, (event: PeerStateChangedEvent) => {
+    socket.on(SocketEvents.PEER_STATE_CHANGED, (raw) => {
+      const event = raw as PeerStateChangedEvent;
       if (event.roomId !== this.activeRoomId) return;
       const p = this.participants.get(event.userId);
       if (p) {
@@ -474,17 +469,20 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
       }
     });
 
-    socket.on(SocketEvents.RTC_OFFER, async (event: RtcOfferEvent) => {
+    socket.on(SocketEvents.RTC_OFFER, async (raw) => {
+      const event = raw as RtcOfferEvent;
       if (event.roomId !== this.activeRoomId) return;
       await this.peerManager.handleOffer(event.fromUserId, event.sdp);
     });
 
-    socket.on(SocketEvents.RTC_ANSWER, async (event: RtcAnswerEvent) => {
+    socket.on(SocketEvents.RTC_ANSWER, async (raw) => {
+      const event = raw as RtcAnswerEvent;
       if (event.roomId !== this.activeRoomId) return;
       await this.peerManager.handleAnswer(event.fromUserId, event.sdp);
     });
 
-    socket.on(SocketEvents.RTC_ICE_CANDIDATE, async (event: RtcIceCandidateEvent) => {
+    socket.on(SocketEvents.RTC_ICE_CANDIDATE, async (raw) => {
+      const event = raw as RtcIceCandidateEvent;
       if (event.roomId !== this.activeRoomId) return;
       await this.peerManager.handleIceCandidate(event.fromUserId, event.candidate);
     });

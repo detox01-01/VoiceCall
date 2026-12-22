@@ -398,12 +398,12 @@ function updateProximityVoice(myPos, otherPlayers) {
 Vercel hosts **only static files** from `packages/web` (`index.html`, CSS/JS, `voicecall-sdk.js`, `voicecall-embed.js`):
 - **0 Serverless Function invocations** → zero effect on your existing website's backend/function limits.
 - **0 WebSocket or audio traffic on Vercel** → voice audio is peer-to-peer (WebRTC), and signaling goes to `packages/server` (hosted separately).
-- **Tiny static file sizes:**
-  - `voicecall-sdk.js`: ~59 KB (~18 KB gzipped)
-  - `voicecall-embed.js`: ~78 KB (~24 KB gzipped)
-  - Standalone web app JS: ~240 KB (~73 KB gzipped)
+- **Very small static file sizes (native WebSocket — zero Socket.IO overhead):**
+  - `voicecall-sdk.js`: ~19 KB (~6 KB gzipped)
+  - `voicecall-embed.js`: ~38 KB (~12 KB gzipped)
+  - Standalone web app JS: ~200 KB (~60 KB gzipped)
 - **Shared Vercel Hobby (Free) Quota:**
-  - **Bandwidth (Fast Data Transfer):** 100 GB/month shared across all projects on the account. At ~18 KB per SDK load, 500,000 loads uses less than 10 GB.
+  - **Bandwidth (Fast Data Transfer):** 100 GB/month shared across all projects on the account. At ~6 KB per SDK load, **1,000,000 loads** uses only ~6 GB.
   - **Builds:** Shared build minutes apply when pushing new commits.
   - **Commercial use:** Vercel Hobby is for personal/non-commercial projects.
 

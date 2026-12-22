@@ -43,14 +43,44 @@ In your Vercel dashboard:
 
 ---
 
-## 3. Add Cloudflare TURN (When Testing on Mobile Data)
+## 3. Deploy Signaling Server to Cloudflare Workers (Free, Zero Sleep!)
 
-When your phone is on **4G/5G** and your PC is on **Wi-Fi**, add a TURN server in `packages/server/.env`:
+This repo includes a hibernation-safe **Cloudflare Worker + Durable Object** at `packages/cloudflare-worker` (configured with `new_sqlite_classes` so it works on Cloudflare's **$0 Free plan**).
 
-```env
-TURN_URL=turn:turn.cloudflare.com:3478?transport=udp,turn:turn.cloudflare.com:3478?transport=tcp
-TURN_USERNAME=<generated-turn-username>
-TURN_CREDENTIAL=<generated-turn-credential>
+```powershell
+cd C:\Users\unnia\Downloads\VoiceCall\packages\cloudflare-worker
+npx wrangler login
+npx wrangler deploy
 ```
 
-Our signaling server automatically reads these variables and sends them to every connected client (website and future web games) with zero code changes.
+Wrangler will print your live URL, e.g.:
+```text
+https://voicecall-signaling.<your-subdomain>.workers.dev
+```
+
+Verify it works by opening:
+```text
+https://voicecall-signaling.<your-subdomain>.workers.dev/api/health
+```
+
+### Connect Your Deployed Vercel Website to Cloudflare
+1. Go to your **Vercel Project → Settings → Environment Variables**.
+2. Add or update:
+   - **Key:** `VITE_SIGNALING_URL`
+   - **Value:** `https://voicecall-signaling.<your-subdomain>.workers.dev`
+3. Go to **Deployments → ... → Redeploy**.
+
+---
+
+## 4. Add Cloudflare TURN (When Testing on Mobile Data)
+
+When your phone is on **4G/5G** and your PC is on **Wi-Fi**, add TURN secrets to the Cloudflare Worker (zero code changes needed):
+
+```powershell
+cd C:\Users\unnia\Downloads\VoiceCall\packages\cloudflare-worker
+npx wrangler secret put TURN_URL
+npx wrangler secret put TURN_USERNAME
+npx wrangler secret put TURN_CREDENTIAL
+```
+
+Our Worker automatically reads these secrets and sends them to every connected client (website and future web games).

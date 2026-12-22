@@ -1,0 +1,20 @@
+name = "voicecall-signaling"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# Durable Object binding (single global hub for presence, ID calls & squad rooms)
+[[durable_objects.bindings]]
+name = "SIGNALING_HUB"
+class_name = "SignalingHub"
+
+# Uses SQLite storage backend so Durable Objects work on Cloudflare's FREE Workers plan!
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingHub"]
+
+[vars]
+CORS_ORIGIN = "*"
+# Add TURN secrets with:
+#   npx wrangler secret put TURN_URL
+#   npx wrangler secret put TURN_USERNAME
+#   npx wrangler secret put TURN_CREDENTIAL
