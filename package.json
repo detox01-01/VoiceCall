@@ -1,0 +1,20 @@
+{
+  "name": "voicecall-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm run dev --workspace=@voicecall/server",
+    "dev:web": "npm run dev --workspace=@voicecall/web",
+    "build": "npm run build --workspace=@voicecall/protocol && npm run build --workspace=@voicecall/sdk && npm run build --workspace=@voicecall/server && npm run build --workspace=@voicecall/web",
+    "build:protocol": "npm run build --workspace=@voicecall/protocol",
+    "build:sdk": "npm run build --workspace=@voicecall/sdk",
+    "build:server": "npm run build --workspace=@voicecall/server",
+    "build:web": "npm run build --workspace=@voicecall/web",
+    "typecheck": "npm run build --workspace=@voicecall/protocol && npm run build --workspace=@voicecall/sdk && npm run build --workspace=@voicecall/server && npm run typecheck --workspace=@voicecall/web"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "VoiceCall — Squad & Direct Voice",
+  "short_name": "VoiceCall",
+  "description": "Reusable web voice chat for direct ID calls and gaming squads.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16"
+}
