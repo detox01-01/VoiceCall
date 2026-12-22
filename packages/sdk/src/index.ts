@@ -13,6 +13,13 @@ export {
   generateShortId,
   generateRoomCode,
   normalizeId,
+  normalizePhone,
+  isValidPhone,
+  isValidPasscode,
+  formatPhone,
   type PeerInfo,
   type IceServerConfig,
+  type AuthAck,
+  type AuthCheckAck,
+  type LookupUserAck,
 } from '@voicecall/protocol';

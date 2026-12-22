@@ -3,8 +3,15 @@ import {
   SocketEvents,
   generateShortId,
   normalizeId,
+  normalizePhone,
+  isValidPhone,
+  isValidPasscode,
   type IceServerConfig,
   type PeerInfo,
+  type AuthCheckPayload,
+  type AuthSignupPayload,
+  type AuthLoginPayload,
+  type AuthVerifyPayload,
   type RegisterPayload,
   type CallInvitePayload,
   type CallRespondPayload,
@@ -37,13 +44,24 @@ interface PendingCall {
   callerId: string;
   calleeId: string;
   accepted: boolean;
+  isConference: boolean;
 }
 
 interface WsAttachment {
   userId?: string;
   info?: PeerInfo;
+  authenticated?: boolean;
+  authToken?: string;
   rooms: string[];
   calls: PendingCall[];
+}
+
+interface UserRow {
+  phone: string;
+  name: string;
+  salt: string;
+  passcode_hash: string;
+  created_at: number;
 }
 
 function corsHeaders(env: Env, origin: string | null): HeadersInit {
@@ -85,11 +103,40 @@ function buildIceServers(env: Env): IceServerConfig[] {
   return servers;
 }
 
+function randomHex(byteLength = 16): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hashPasscode(passcode: string, salt: string): Promise<string> {
+  const data = new TextEncoder().encode(`${salt}:${passcode}`);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 export class SignalingHub extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    // Free hibernation auto-reply for keepalive pings without waking the DO
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS users (
+        phone TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        passcode_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        token TEXT PRIMARY KEY,
+        phone TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -101,16 +148,19 @@ export class SignalingHub extends DurableObject<Env> {
     }
 
     if (url.pathname === '/api/health') {
-      const onlineUsers = this.getAllRegistered().length;
+      const registered = this.getAllRegistered();
       const roomSet = new Set<string>();
-      for (const { att } of this.getAllRegistered()) {
+      for (const { att } of registered) {
         for (const r of att.rooms) roomSet.add(r);
       }
+      const totalRow = this.ctx.storage.sql.exec('SELECT COUNT(*) AS count FROM users').toArray()[0] as { count: number } | undefined;
       return Response.json(
         {
           ok: true,
           runtime: 'cloudflare-durable-object',
-          onlineUsers,
+          authEnabled: true,
+          registeredAccounts: Number(totalRow?.count ?? 0),
+          onlineUsers: registered.length,
           activeRooms: roomSet.size,
           turnConfigured: Boolean(this.env.TURN_URL?.trim()),
           timestamp: Date.now(),
@@ -141,7 +191,7 @@ export class SignalingHub extends DurableObject<Env> {
     return new Response('Not found', { status: 404, headers });
   }
 
-  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== 'string') return;
     if (message === 'ping') {
       this.safeSendRaw(ws, 'pong');
@@ -163,11 +213,26 @@ export class SignalingHub extends DurableObject<Env> {
     };
 
     switch (msg.e) {
+      case SocketEvents.AUTH_CHECK:
+        this.onAuthCheck((msg.d ?? {}) as AuthCheckPayload, reply);
+        break;
+      case SocketEvents.AUTH_SIGNUP:
+        await this.onAuthSignup((msg.d ?? {}) as AuthSignupPayload, reply);
+        break;
+      case SocketEvents.AUTH_LOGIN:
+        await this.onAuthLogin((msg.d ?? {}) as AuthLoginPayload, reply);
+        break;
+      case SocketEvents.AUTH_VERIFY:
+        this.onAuthVerify((msg.d ?? {}) as AuthVerifyPayload, reply);
+        break;
+      case SocketEvents.AUTH_LOGOUT:
+        this.onAuthLogout(ws, (msg.d ?? {}) as AuthVerifyPayload, reply);
+        break;
       case SocketEvents.REGISTER:
         this.onRegister(ws, (msg.d ?? {}) as RegisterPayload, reply);
         break;
       case SocketEvents.USER_LOOKUP:
-        this.onLookup(String(msg.d ?? ''), reply);
+        this.onLookup(ws, String(msg.d ?? ''), reply);
         break;
       case SocketEvents.CALL_INVITE:
         this.onCallInvite(ws, (msg.d ?? {}) as CallInvitePayload, reply);
@@ -210,6 +275,141 @@ export class SignalingHub extends DurableObject<Env> {
     this.cleanupSocket(ws);
   }
 
+  private getUserRow(phone: string): UserRow | undefined {
+    const rows = this.ctx.storage.sql
+      .exec('SELECT phone, name, salt, passcode_hash, created_at FROM users WHERE phone = ?', phone)
+      .toArray() as unknown as UserRow[];
+    return rows[0];
+  }
+
+  private getSessionUser(token: string): { phone: string; name: string } | undefined {
+    if (!token) return undefined;
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT u.phone, u.name FROM sessions s JOIN users u ON u.phone = s.phone WHERE s.token = ?',
+        token,
+      )
+      .toArray() as unknown as Array<{ phone: string; name: string }>;
+    return rows[0];
+  }
+
+  private createSession(phone: string): string {
+    const token = randomHex(24);
+    this.ctx.storage.sql.exec(
+      'INSERT INTO sessions (token, phone, created_at) VALUES (?, ?, ?)',
+      token,
+      phone,
+      Date.now(),
+    );
+    return token;
+  }
+
+  private onAuthCheck(payload: AuthCheckPayload, reply: (d: unknown) => void): void {
+    const phone = normalizePhone(payload.phone ?? '');
+    if (!isValidPhone(phone)) {
+      reply({ ok: false, exists: false, error: 'Enter a valid 10-digit number.' });
+      return;
+    }
+    const row = this.getUserRow(phone);
+    reply({
+      ok: true,
+      exists: Boolean(row),
+      name: row?.name,
+    });
+  }
+
+  private async onAuthSignup(payload: AuthSignupPayload, reply: (d: unknown) => void): Promise<void> {
+    const phone = normalizePhone(payload.phone ?? '');
+    const name = (payload.name ?? '').trim().slice(0, 32);
+    const passcode = (payload.passcode ?? '').trim();
+
+    if (!isValidPhone(phone)) {
+      reply({ ok: false, error: 'Phone number must be exactly 10 digits.' });
+      return;
+    }
+    if (name.length < 2) {
+      reply({ ok: false, error: 'Please enter your name (at least 2 characters).' });
+      return;
+    }
+    if (!isValidPasscode(passcode)) {
+      reply({ ok: false, error: 'Passcode must be exactly 4 digits.' });
+      return;
+    }
+    if (this.getUserRow(phone)) {
+      reply({ ok: false, error: 'This number is already registered. Please log in.' });
+      return;
+    }
+
+    const salt = randomHex(16);
+    const hash = await hashPasscode(passcode, salt);
+    this.ctx.storage.sql.exec(
+      'INSERT INTO users (phone, name, salt, passcode_hash, created_at) VALUES (?, ?, ?, ?, ?)',
+      phone,
+      name,
+      salt,
+      hash,
+      Date.now(),
+    );
+
+    const token = this.createSession(phone);
+    reply({
+      ok: true,
+      token,
+      user: { phone, name },
+    });
+  }
+
+  private async onAuthLogin(payload: AuthLoginPayload, reply: (d: unknown) => void): Promise<void> {
+    const phone = normalizePhone(payload.phone ?? '');
+    const passcode = (payload.passcode ?? '').trim();
+
+    if (!isValidPhone(phone)) {
+      reply({ ok: false, error: 'Phone number must be exactly 10 digits.' });
+      return;
+    }
+    if (!isValidPasscode(passcode)) {
+      reply({ ok: false, error: 'Passcode must be exactly 4 digits.' });
+      return;
+    }
+
+    const row = this.getUserRow(phone);
+    if (!row) {
+      reply({ ok: false, error: 'Number not found. Create an account instead.' });
+      return;
+    }
+
+    const expected = await hashPasscode(passcode, row.salt);
+    if (expected !== row.passcode_hash) {
+      reply({ ok: false, error: 'Incorrect 4-digit passcode.' });
+      return;
+    }
+
+    const token = this.createSession(phone);
+    reply({
+      ok: true,
+      token,
+      user: { phone: row.phone, name: row.name },
+    });
+  }
+
+  private onAuthVerify(payload: AuthVerifyPayload, reply: (d: unknown) => void): void {
+    const user = this.getSessionUser(payload.token ?? '');
+    if (!user) {
+      reply({ ok: false, error: 'Session expired. Please log in again.' });
+      return;
+    }
+    reply({ ok: true, token: payload.token, user });
+  }
+
+  private onAuthLogout(ws: WebSocket, payload: AuthVerifyPayload, reply: (d: unknown) => void): void {
+    const token = payload.token || this.getAttachment(ws).authToken;
+    if (token) {
+      this.ctx.storage.sql.exec('DELETE FROM sessions WHERE token = ?', token);
+    }
+    this.cleanupSocket(ws);
+    reply({ ok: true });
+  }
+
   private getAttachment(ws: WebSocket): WsAttachment {
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (att && Array.isArray(att.rooms)) {
@@ -231,6 +431,15 @@ export class SignalingHub extends DurableObject<Env> {
       }
     }
     return result;
+  }
+
+  private getRoomMembers(roomId: string, excludeWs?: WebSocket): Array<{ ws: WebSocket; att: WsAttachment; info: PeerInfo }> {
+    const members: Array<{ ws: WebSocket; att: WsAttachment; info: PeerInfo }> = [];
+    for (const entry of this.getAllRegistered()) {
+      if (excludeWs && entry.ws === excludeWs) continue;
+      if (entry.att.rooms.includes(roomId)) members.push(entry);
+    }
+    return members;
   }
 
   private findByUserId(userId: string): { ws: WebSocket; att: WsAttachment; info: PeerInfo } | undefined {
@@ -264,20 +473,57 @@ export class SignalingHub extends DurableObject<Env> {
   }
 
   private onRegister(ws: WebSocket, payload: RegisterPayload, reply: (d: unknown) => void): void {
-    const requestedId = payload.userId ? normalizeId(payload.userId) : '';
-    const userId = requestedId || generateShortId();
+    const gameId = (payload.gameId ?? 'standalone').trim().slice(0, 48) || 'standalone';
 
-    const existing = this.findByUserId(userId);
-    if (existing && existing.ws !== ws) {
+    let userId: string;
+    let displayName: string;
+    let authenticated = false;
+
+    if (payload.authToken) {
+      const sessionUser = this.getSessionUser(payload.authToken);
+      if (!sessionUser) {
+        reply({
+          ok: false,
+          authInvalid: true,
+          error: 'Invalid or expired login session. Please sign in again.',
+        });
+        return;
+      }
+      userId = sessionUser.phone;
+      displayName = sessionUser.name;
+      authenticated = true;
+    } else if (gameId !== 'standalone') {
+      // Headless game SDK compatibility (rooms/proximity voice)
+      const requestedId = payload.userId ? normalizeId(payload.userId) : '';
+      userId = requestedId || generateShortId();
+      displayName = (payload.displayName ?? '').trim().slice(0, 32) || userId;
+    } else {
       reply({
         ok: false,
-        error: `User ID "${userId}" is already connected. Try another ID.`,
+        authInvalid: true,
+        error: 'Please log in with your 10-digit number and passcode.',
       });
       return;
     }
 
-    const displayName = (payload.displayName ?? '').trim().slice(0, 32) || userId;
-    const gameId = (payload.gameId ?? 'standalone').trim().slice(0, 48) || 'standalone';
+    // If the same authenticated user opens a fresh session/tab, replace stale connection cleanly
+    const existing = this.findByUserId(userId);
+    if (existing && existing.ws !== ws) {
+      if (authenticated) {
+        this.cleanupSocket(existing.ws);
+        try {
+          existing.ws.close(1000, 'replaced_by_new_session');
+        } catch {
+          // Ignore
+        }
+      } else {
+        reply({
+          ok: false,
+          error: `User ID "${userId}" is already connected. Try another ID.`,
+        });
+        return;
+      }
+    }
 
     const info: PeerInfo = {
       userId,
@@ -285,11 +531,14 @@ export class SignalingHub extends DurableObject<Env> {
       gameId,
       muted: false,
       deafened: false,
+      authenticated,
     };
 
     const att = this.getAttachment(ws);
     att.userId = userId;
     att.info = info;
+    att.authenticated = authenticated;
+    att.authToken = payload.authToken;
     this.setAttachment(ws, att);
 
     this.broadcastOnlineCount();
@@ -301,47 +550,77 @@ export class SignalingHub extends DurableObject<Env> {
     });
   }
 
-  private onLookup(rawId: string, reply: (d: unknown) => void): void {
-    const target = this.findByUserId(normalizeId(rawId));
+  private onLookup(ws: WebSocket, rawId: string, reply: (d: unknown) => void): void {
+    const caller = this.getAttachment(ws);
+    if (!caller.authenticated) {
+      reply({ ok: false, online: false, error: 'Please log in first.' });
+      return;
+    }
+
+    const cleanedPhone = normalizePhone(rawId);
+    const idToLookup = cleanedPhone.length === 10 ? cleanedPhone : normalizeId(rawId);
+    const account = isValidPhone(idToLookup) ? this.getUserRow(idToLookup) : undefined;
+    const onlineEntry = this.findByUserId(idToLookup);
+
     reply({
       ok: true,
-      online: Boolean(target),
-      user: target?.info,
+      exists: Boolean(account || onlineEntry),
+      online: Boolean(onlineEntry),
+      name: onlineEntry?.info.displayName ?? account?.name,
+      user: onlineEntry?.info,
     });
   }
 
   private onCallInvite(ws: WebSocket, payload: CallInvitePayload, reply: (d: unknown) => void): void {
     const caller = this.getAttachment(ws);
-    if (!caller.info) {
-      reply({ ok: false, error: 'Not registered yet.' });
+    if (!caller.info || !caller.authenticated) {
+      reply({ ok: false, error: 'Please log in before making a call.' });
       return;
     }
 
-    const targetId = normalizeId(payload.targetUserId ?? '');
-    if (!targetId) {
-      reply({ ok: false, error: 'Please enter a valid User ID.' });
+    const rawTarget = payload.targetUserId ?? '';
+    const cleaned = normalizePhone(rawTarget);
+    const targetId = isValidPhone(cleaned) ? cleaned : normalizeId(rawTarget);
+
+    if (!targetId || (caller.info.gameId === 'standalone' && !isValidPhone(targetId))) {
+      reply({ ok: false, error: 'Enter a valid 10-digit phone number.' });
       return;
     }
     if (targetId === caller.info.userId) {
-      reply({ ok: false, error: 'You cannot call yourself.' });
+      reply({ ok: false, error: 'You cannot call your own number.' });
       return;
     }
 
     const callee = this.findByUserId(targetId);
     if (!callee) {
-      reply({ ok: false, error: `User "${targetId}" is offline or not found.` });
+      const account = this.getUserRow(targetId);
+      reply({
+        ok: false,
+        error: account
+          ? `${account.name} (${targetId}) is currently offline.`
+          : `No user found with number ${targetId}.`,
+      });
       return;
     }
 
-    const callId = crypto.randomUUID();
-    const roomId = `CALL-${callId.slice(0, 8).toUpperCase()}`;
+    const isConference = Boolean(payload.roomId);
+    const roomId = payload.roomId ? normalizeId(payload.roomId) : `CALL-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
 
+    if (isConference && callee.att.rooms.includes(roomId)) {
+      reply({ ok: false, error: `${callee.info.displayName} is already in this call.` });
+      return;
+    }
+
+    const existingParticipants = isConference ? this.getRoomMembers(roomId).map((m) => m.info) : [caller.info];
+
+    const callId = crypto.randomUUID();
     const pending: PendingCall = {
       callId,
       roomId,
       callerId: caller.info.userId,
       calleeId: callee.info.userId,
       accepted: false,
+      isConference,
     };
 
     caller.calls.push(pending);
@@ -353,9 +632,11 @@ export class SignalingHub extends DurableObject<Env> {
       callId,
       roomId,
       from: caller.info,
+      isConference,
+      existingParticipants,
     });
 
-    reply({ ok: true, callId, roomId });
+    reply({ ok: true, callId, roomId, target: callee.info });
   }
 
   private removeCallFromSocket(ws: WebSocket, callId: string): void {
@@ -394,6 +675,7 @@ export class SignalingHub extends DurableObject<Env> {
       callId: call.callId,
       roomId: call.roomId,
       peer: callee.info,
+      isConference: call.isConference,
     });
   }
 
@@ -408,6 +690,7 @@ export class SignalingHub extends DurableObject<Env> {
         callId: call.callId,
         reason: 'declined',
         byUserId: callee.info.userId,
+        byName: callee.info.displayName,
       });
       this.removeCallFromSocket(caller.ws, call.callId);
     }
@@ -419,13 +702,22 @@ export class SignalingHub extends DurableObject<Env> {
     const call = actor.calls.find((c) => c.callId === payload.callId);
     if (!actor.info || !call) return;
 
+    const roomMembers = this.getRoomMembers(call.roomId, ws);
+
+    // If 2+ OTHER people are still talking in this conference call, keep them connected!
+    if (roomMembers.length >= 2 && call.accepted) {
+      this.removeCallFromSocket(ws, call.callId);
+      return;
+    }
+
     const otherId = actor.info.userId === call.callerId ? call.calleeId : call.callerId;
     const other = this.findByUserId(otherId);
-    if (other) {
+    if (other && (!call.accepted || roomMembers.length <= 1)) {
       this.emitEvent(other.ws, SocketEvents.CALL_ENDED, {
         callId: call.callId,
         reason: call.accepted ? 'hangup' : 'cancelled',
         byUserId: actor.info.userId,
+        byName: actor.info.displayName,
       });
       this.removeCallFromSocket(other.ws, call.callId);
     }
@@ -445,7 +737,8 @@ export class SignalingHub extends DurableObject<Env> {
       return;
     }
 
-    if (!att.rooms.includes(roomId)) {
+    const alreadyIn = att.rooms.includes(roomId);
+    if (!alreadyIn) {
       att.rooms.push(roomId);
       this.setAttachment(ws, att);
     }
@@ -455,10 +748,12 @@ export class SignalingHub extends DurableObject<Env> {
       if (entry.ws === ws) continue;
       if (!entry.att.rooms.includes(roomId)) continue;
       existingPeers.push(entry.info);
-      this.emitEvent(entry.ws, SocketEvents.ROOM_PEER_JOINED, {
-        roomId,
-        peer: att.info,
-      });
+      if (!alreadyIn) {
+        this.emitEvent(entry.ws, SocketEvents.ROOM_PEER_JOINED, {
+          roomId,
+          peer: att.info,
+        });
+      }
     }
 
     reply({ ok: true, roomId, peers: existingPeers });
@@ -530,19 +825,20 @@ export class SignalingHub extends DurableObject<Env> {
     const att = this.getAttachment(ws);
     if (!att.info) return;
     const userId = att.info.userId;
+    const userName = att.info.displayName;
 
-    // Clear rooms on this socket first
     const leftRooms = [...att.rooms];
     const leftCalls = [...att.calls];
     att.rooms = [];
     att.calls = [];
     att.userId = undefined;
     att.info = undefined;
+    att.authenticated = false;
     this.setAttachment(ws, att);
 
     for (const roomId of leftRooms) {
-      for (const entry of this.getAllRegistered()) {
-        if (!entry.att.rooms.includes(roomId)) continue;
+      const remaining = this.getRoomMembers(roomId);
+      for (const entry of remaining) {
         this.emitEvent(entry.ws, SocketEvents.ROOM_PEER_LEFT, {
           roomId,
           userId,
@@ -551,6 +847,11 @@ export class SignalingHub extends DurableObject<Env> {
     }
 
     for (const call of leftCalls) {
+      const remaining = this.getRoomMembers(call.roomId);
+      // If 2+ people remain in conference call, only remove this socket's call record
+      if (call.accepted && remaining.length >= 2) {
+        continue;
+      }
       const otherId = call.callerId === userId ? call.calleeId : call.callerId;
       const other = this.findByUserId(otherId);
       if (other) {
@@ -558,6 +859,7 @@ export class SignalingHub extends DurableObject<Env> {
           callId: call.callId,
           reason: 'offline',
           byUserId: userId,
+          byName: userName,
         });
         this.removeCallFromSocket(other.ws, call.callId);
       }
@@ -576,7 +878,6 @@ export default {
       });
     }
 
-    // Route all signaling traffic to a single global Durable Object hub
     const id = env.SIGNALING_HUB.idFromName('global-hub');
     const stub = env.SIGNALING_HUB.get(id);
     return stub.fetch(request);

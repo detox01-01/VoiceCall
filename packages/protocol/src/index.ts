@@ -4,6 +4,7 @@ export interface PeerInfo {
   gameId: string;
   muted: boolean;
   deafened: boolean;
+  authenticated?: boolean;
 }
 
 export interface IceServerConfig {
@@ -12,27 +13,69 @@ export interface IceServerConfig {
   credential?: string;
 }
 
+export interface AuthCheckPayload {
+  phone: string;
+}
+
+export interface AuthCheckAck {
+  ok: boolean;
+  exists: boolean;
+  name?: string;
+  error?: string;
+}
+
+export interface AuthSignupPayload {
+  phone: string;
+  name: string;
+  passcode: string;
+}
+
+export interface AuthLoginPayload {
+  phone: string;
+  passcode: string;
+}
+
+export interface AuthAck {
+  ok: boolean;
+  token?: string;
+  user?: {
+    phone: string;
+    name: string;
+  };
+  error?: string;
+}
+
+export interface AuthVerifyPayload {
+  token: string;
+}
+
 export interface RegisterPayload {
   userId?: string;
   displayName?: string;
   gameId?: string;
+  authToken?: string;
 }
 
 export interface RegisterAck {
   ok: boolean;
   user?: PeerInfo;
   iceServers?: IceServerConfig[];
+  authInvalid?: boolean;
   error?: string;
 }
 
 export interface CallInvitePayload {
   targetUserId: string;
+  /** When adding a new person into an existing active call / conference */
+  roomId?: string;
+  isConference?: boolean;
 }
 
 export interface CallInviteAck {
   ok: boolean;
   callId?: string;
   roomId?: string;
+  target?: PeerInfo;
   error?: string;
 }
 
@@ -40,22 +83,27 @@ export interface IncomingCallEvent {
   callId: string;
   roomId: string;
   from: PeerInfo;
+  isConference?: boolean;
+  existingParticipants?: PeerInfo[];
 }
 
 export interface CallRespondPayload {
   callId: string;
+  roomId?: string;
 }
 
 export interface CallEndedEvent {
   callId: string;
   reason: 'declined' | 'hangup' | 'busy' | 'offline' | 'cancelled' | 'error';
   byUserId?: string;
+  byName?: string;
 }
 
 export interface CallAcceptedEvent {
   callId: string;
   roomId: string;
   peer: PeerInfo;
+  isConference?: boolean;
 }
 
 export interface RoomJoinPayload {
@@ -134,17 +182,27 @@ export interface RtcIceCandidateEvent {
 
 export interface LookupUserAck {
   ok: boolean;
+  exists?: boolean;
   online: boolean;
   user?: PeerInfo;
+  name?: string;
+  error?: string;
 }
 
 export const SocketEvents = {
+  // Auth (permanent 10-digit number + 4-digit passcode)
+  AUTH_CHECK: 'auth:check',
+  AUTH_SIGNUP: 'auth:signup',
+  AUTH_LOGIN: 'auth:login',
+  AUTH_VERIFY: 'auth:verify',
+  AUTH_LOGOUT: 'auth:logout',
+
   // Presence & identity
   REGISTER: 'register',
   USER_LOOKUP: 'user:lookup',
   ONLINE_COUNT: 'presence:count',
 
-  // 1-on-1 call signaling
+  // Direct & conference call signaling
   CALL_INVITE: 'call:invite',
   CALL_INCOMING: 'call:incoming',
   CALL_ACCEPT: 'call:accept',
@@ -153,7 +211,7 @@ export const SocketEvents = {
   CALL_HANGUP: 'call:hangup',
   CALL_ENDED: 'call:ended',
 
-  // Squad / conference rooms
+  // Active call / room mesh membership
   ROOM_JOIN: 'room:join',
   ROOM_LEAVE: 'room:leave',
   ROOM_PEER_JOINED: 'room:peer-joined',
@@ -184,4 +242,22 @@ export function generateRoomCode(): string {
 
 export function normalizeId(raw: string): string {
   return raw.trim().toUpperCase();
+}
+
+export function normalizePhone(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 10);
+}
+
+export function isValidPhone(raw: string): boolean {
+  return /^\d{10}$/.test(raw.trim());
+}
+
+export function isValidPasscode(raw: string): boolean {
+  return /^\d{4}$/.test(raw.trim());
+}
+
+export function formatPhone(raw: string): string {
+  const digits = normalizePhone(raw);
+  if (digits.length !== 10) return raw;
+  return `${digits.slice(0, 5)} ${digits.slice(5)}`;
 }

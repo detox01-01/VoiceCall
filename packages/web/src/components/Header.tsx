@@ -1,87 +1,75 @@
-import { Check, Copy, Link2, Radio, Users } from 'lucide-react';
+import { Check, Copy, LogOut, Phone, Settings } from 'lucide-react';
 import { useState } from 'react';
-import type { PeerInfo } from '@voicecall/sdk';
+import { formatPhone, type PeerInfo } from '@voicecall/sdk';
 
 interface HeaderProps {
-  user: PeerInfo | null;
+  user: PeerInfo;
   connected: boolean;
   onlineCount: number;
+  onOpenSettings: () => void;
+  onLogout: () => void;
 }
 
-export function Header({ user, connected, onlineCount }: HeaderProps) {
-  const [copiedId, setCopiedId] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
+export function Header({ user, connected, onlineCount, onOpenSettings, onLogout }: HeaderProps) {
+  const [copied, setCopied] = useState(false);
 
-  const copyId = async () => {
-    if (!user) return;
+  const copyNumber = async () => {
     await navigator.clipboard.writeText(user.userId);
-    setCopiedId(true);
-    setTimeout(() => setCopiedId(false), 1800);
-  };
-
-  const copyCallLink = async () => {
-    if (!user) return;
-    const url = `${window.location.origin}/?call=${encodeURIComponent(user.userId)}`;
-    await navigator.clipboard.writeText(url);
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 1800);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
   };
 
   return (
-    <header className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-4 backdrop-blur-md">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500 to-indigo-600 shadow-lg shadow-cyan-500/20">
-            <Radio className="h-5 w-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-lg font-bold tracking-tight text-white">VoiceCall</h1>
-            <div className="flex items-center gap-2 text-xs">
-              <span
-                className={`inline-flex h-2 w-2 rounded-full ${
-                  connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400 animate-pulse'
-                }`}
-              />
-              <span className="text-slate-400">
-                {connected ? 'Online' : 'Connecting...'}
-              </span>
-              <span className="text-slate-600">•</span>
-              <span className="inline-flex items-center gap-1 text-slate-400">
-                <Users className="h-3.5 w-3.5" />
-                {onlineCount} live
-              </span>
-            </div>
-          </div>
+    <header className="flex items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/70 px-4 py-3 backdrop-blur-md">
+      <div className="flex min-w-0 items-center gap-3">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-cyan-600 shadow-md shadow-emerald-500/15">
+          <Phone className="h-4 w-4 text-white" />
         </div>
-
-        {user && (
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="rounded-xl border border-slate-700/80 bg-slate-950/70 px-3 py-1.5">
-              <div className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
-                Your ID
-              </div>
-              <div className="font-mono text-sm font-semibold tracking-wider text-cyan-300">
-                {user.userId}
-              </div>
-            </div>
-            <button
-              onClick={copyId}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/80 px-3 text-xs font-medium text-slate-200 transition hover:bg-slate-700 active:scale-95"
-              title="Copy your ID"
-            >
-              {copiedId ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-              {copiedId ? 'Copied' : 'Copy'}
-            </button>
-            <button
-              onClick={copyCallLink}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/20 active:scale-95"
-              title="Copy direct call link"
-            >
-              {copiedLink ? <Check className="h-4 w-4 text-emerald-400" /> : <Link2 className="h-4 w-4" />}
-              {copiedLink ? 'Link Copied' : 'Share Link'}
-            </button>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-sm font-semibold text-white">{user.displayName}</span>
+            <span
+              className={`inline-flex h-2 w-2 shrink-0 rounded-full ${
+                connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400 animate-pulse'
+              }`}
+              title={connected ? 'Online' : 'Reconnecting'}
+            />
           </div>
-        )}
+          <button
+            type="button"
+            onClick={copyNumber}
+            className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-xs text-slate-400 transition hover:text-emerald-300"
+            title="Tap to copy your 10-digit number"
+          >
+            <span>{formatPhone(user.userId)}</span>
+            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+            {copied && <span className="font-sans text-[10px] text-emerald-400">Copied</span>}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5">
+        <span className="hidden rounded-lg bg-slate-950/70 px-2.5 py-1 text-[11px] font-medium text-slate-400 sm:inline-flex">
+          {onlineCount} online
+        </span>
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-slate-800 bg-slate-950/60 text-slate-300 transition hover:bg-slate-800 hover:text-white active:scale-95"
+          aria-label="Audio Settings"
+          title="Audio Settings"
+        >
+          <Settings className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onLogout}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-slate-800 bg-slate-950/60 text-slate-400 transition hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-300 active:scale-95"
+          aria-label="Sign Out"
+          title="Sign Out"
+        >
+          <LogOut className="h-4 w-4" />
+        </button>
       </div>
     </header>
   );

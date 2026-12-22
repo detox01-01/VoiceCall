@@ -1,66 +1,81 @@
-import { Phone, Settings, Users } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   VoiceClient,
-  generateShortId,
+  formatPhone,
   type IncomingCallHandle,
   type ParticipantState,
   type PeerInfo,
   type SessionMode,
 } from '@voicecall/sdk';
+import { AuthScreen } from './components/AuthScreen';
 import { Header } from './components/Header';
-import { CallById } from './components/CallById';
-import { SquadRoom } from './components/SquadRoom';
+import { DialerView, type RecentCall } from './components/DialerView';
+import { ActiveCallView } from './components/ActiveCallView';
 import { IncomingCallModal } from './components/IncomingCallModal';
-import { ActiveCallBar } from './components/ActiveCallBar';
 import { DeviceSettings } from './components/DeviceSettings';
 
-type Tab = 'call' | 'squad' | 'settings';
+const SESSION_TOKEN_KEY = 'voicecall_session_token';
+const RECENT_CALLS_KEY = 'voicecall_recent_calls';
 
-const STORAGE_ID_KEY = 'voicecall_user_id';
-const STORAGE_NAME_KEY = 'voicecall_display_name';
-
-function getSavedUserId(): string {
+function loadRecentCalls(): RecentCall[] {
   try {
-    const existing = localStorage.getItem(STORAGE_ID_KEY);
-    if (existing) return existing;
-    const created = generateShortId();
-    localStorage.setItem(STORAGE_ID_KEY, created);
-    return created;
+    const raw = localStorage.getItem(RECENT_CALLS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as RecentCall[];
+    return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
   } catch {
-    return generateShortId();
+    return [];
   }
 }
 
-function getSavedDisplayName(fallback: string): string {
+function saveRecentCalls(list: RecentCall[]) {
   try {
-    return localStorage.getItem(STORAGE_NAME_KEY) || fallback;
+    localStorage.setItem(RECENT_CALLS_KEY, JSON.stringify(list.slice(0, 12)));
   } catch {
-    return fallback;
+    // Ignore storage errors
+  }
+}
+
+function playJoinChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(523.25, ctx.currentTime);
+    osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.26);
+  } catch {
+    // Ignore autoplay restrictions
   }
 }
 
 export default function App() {
-  const params = useMemo(() => new URLSearchParams(window.location.search), []);
-  const urlCallId = params.get('call') ?? '';
-  const urlRoomId = params.get('room') ?? '';
-
-  const [tab, setTab] = useState<Tab>(urlRoomId ? 'squad' : 'call');
+  const [authChecking, setAuthChecking] = useState(true);
   const [connected, setConnected] = useState(false);
   const [onlineCount, setOnlineCount] = useState(0);
   const [selfUser, setSelfUser] = useState<PeerInfo | null>(null);
-  const [displayName, setDisplayName] = useState(() => getSavedDisplayName('Player'));
 
   const [sessionMode, setSessionMode] = useState<SessionMode>('idle');
-  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [remotePeer, setRemotePeer] = useState<PeerInfo | null>(null);
   const [participants, setParticipants] = useState<ParticipantState[]>([]);
   const [incomingCall, setIncomingCall] = useState<IncomingCallHandle | null>(null);
+  const [recentCalls, setRecentCalls] = useState<RecentCall[]>(() => loadRecentCalls());
 
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
@@ -71,18 +86,27 @@ export default function App() {
   const [pttActive, setPttActive] = useState(false);
 
   const clientRef = useRef<VoiceClient | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 4000);
+  }, []);
+
+  const addRecentCall = useCallback((entry: RecentCall) => {
+    setRecentCalls((prev) => {
+      const next = [entry, ...prev.filter((r) => r.phone !== entry.phone || Date.now() - r.timestamp > 5000)].slice(0, 12);
+      saveRecentCalls(next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
-    const userId = getSavedUserId();
-    const initialName = getSavedDisplayName(`Player-${userId.slice(0, 3)}`);
-    setDisplayName(initialName);
-
     const serverUrl = (import.meta.env.VITE_SIGNALING_URL as string | undefined) || window.location.origin;
 
     const client = new VoiceClient({
       serverUrl,
-      userId,
-      displayName: initialName,
       gameId: 'standalone',
     });
     clientRef.current = client;
@@ -94,6 +118,16 @@ export default function App() {
       client.listAudioInputs().then(setDevices).catch(() => {});
     });
 
+    client.on('authInvalid', () => {
+      try {
+        localStorage.removeItem(SESSION_TOKEN_KEY);
+      } catch {
+        // Ignore
+      }
+      setSelfUser(null);
+      setConnected(false);
+    });
+
     client.on('disconnected', () => {
       setConnected(false);
     });
@@ -102,16 +136,30 @@ export default function App() {
       setOnlineCount(count);
     });
 
-    client.on('sessionChanged', ({ mode, roomId, remotePeer: peer }) => {
+    client.on('sessionChanged', ({ mode, remotePeer: peer }) => {
       setSessionMode(mode);
-      setActiveRoomId(roomId);
       setRemotePeer(peer ?? null);
-      if (mode === 'room') setTab('squad');
-      if (mode === 'call' || mode === 'calling') setTab('call');
     });
 
     client.on('participantsChanged', (list) => {
       setParticipants(list);
+    });
+
+    client.on('participantJoined', (peer) => {
+      playJoinChime();
+      showToast(`${peer.displayName} (${formatPhone(peer.userId)}) joined the call`);
+      if (client.getParticipants().length > 1) {
+        addRecentCall({
+          phone: peer.userId,
+          name: peer.displayName,
+          type: 'conference',
+          timestamp: Date.now(),
+        });
+      }
+    });
+
+    client.on('participantLeft', ({ userId, displayName }) => {
+      showToast(`${displayName || formatPhone(userId)} left the call`);
     });
 
     client.on('localSpeaking', ({ isSpeaking }) => {
@@ -122,32 +170,63 @@ export default function App() {
       setIncomingCall(call);
     });
 
-    client.on('callEnded', ({ reason }) => {
+    client.on('callEnded', ({ reason, byName, byUserId }) => {
       setIncomingCall(null);
+      const who = byName || (byUserId ? formatPhone(byUserId) : 'User');
       if (reason === 'declined') {
-        setErrorMsg('Call was declined.');
+        setErrorMsg(`${who} declined the call.`);
       } else if (reason === 'offline') {
-        setErrorMsg('User went offline.');
+        setErrorMsg(`${who} went offline.`);
       }
+    });
+
+    client.on('conferenceInviteEnded', ({ reason, byName, byUserId }) => {
+      const who = byName || (byUserId ? formatPhone(byUserId) : 'User');
+      showToast(reason === 'declined' ? `${who} declined the conference invite.` : `${who} is unavailable.`);
     });
 
     client.on('error', ({ message }) => {
       setErrorMsg(message);
     });
 
-    client.connect().catch((err) => {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to connect to voice server.');
-    });
+    // Always verify saved session on page load before allowing access
+    const savedToken = (() => {
+      try {
+        return localStorage.getItem(SESSION_TOKEN_KEY) || '';
+      } catch {
+        return '';
+      }
+    })();
+
+    if (!savedToken) {
+      setAuthChecking(false);
+      return () => {
+        client.disconnect();
+      };
+    }
+
+    client
+      .connect(savedToken)
+      .catch(() => {
+        try {
+          localStorage.removeItem(SESSION_TOKEN_KEY);
+        } catch {
+          // Ignore
+        }
+        setSelfUser(null);
+      })
+      .finally(() => {
+        setAuthChecking(false);
+      });
 
     return () => {
       client.disconnect();
     };
-  }, []);
+  }, [addRecentCall, showToast]);
 
-  // Spacebar Push-to-Talk on desktop
+  // Desktop Spacebar Push-to-Talk
   useEffect(() => {
     if (!pushToTalk || sessionMode === 'idle') return;
-
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== 'Space' || e.repeat) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -157,14 +236,12 @@ export default function App() {
       setMuted(false);
       clientRef.current?.setMuted(false);
     };
-
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return;
       setPttActive(false);
       setMuted(true);
       clientRef.current?.setMuted(true);
     };
-
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     return () => {
@@ -172,6 +249,62 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [pushToTalk, sessionMode]);
+
+  const finishAuth = async (token: string) => {
+    try {
+      localStorage.setItem(SESSION_TOKEN_KEY, token);
+    } catch {
+      // Ignore
+    }
+    await clientRef.current?.connect(token);
+  };
+
+  const handleLogout = async () => {
+    const token = (() => {
+      try {
+        return localStorage.getItem(SESSION_TOKEN_KEY) || '';
+      } catch {
+        return '';
+      }
+    })();
+    await clientRef.current?.logout(token);
+    try {
+      localStorage.removeItem(SESSION_TOKEN_KEY);
+    } catch {
+      // Ignore
+    }
+    setSelfUser(null);
+    setConnected(false);
+    setSessionMode('idle');
+    setParticipants([]);
+    setIncomingCall(null);
+    setSettingsOpen(false);
+  };
+
+  const handleCall = async (phone: string, knownName?: string) => {
+    setErrorMsg(null);
+    try {
+      await clientRef.current?.unlockAudio();
+      const res = await clientRef.current?.callUser(phone);
+      if (res) {
+        addRecentCall({
+          phone,
+          name: res.target?.displayName || knownName || formatPhone(phone),
+          type: 'outgoing',
+          timestamp: Date.now(),
+        });
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to place call.');
+    }
+  };
+
+  const handleAddPerson = async (phone: string) => {
+    const res = await clientRef.current?.addParticipantToCall(phone);
+    if (res) {
+      showToast(`Ringing ${res.target?.displayName || formatPhone(phone)}...`);
+    }
+  };
 
   const handleToggleMute = () => {
     const next = !muted;
@@ -188,42 +321,8 @@ export default function App() {
   const handleTogglePushToTalk = (enabled: boolean) => {
     setPushToTalk(enabled);
     setPttActive(false);
-    if (enabled) {
-      setMuted(true);
-      clientRef.current?.setMuted(true);
-    } else {
-      setMuted(false);
-      clientRef.current?.setMuted(false);
-    }
-  };
-
-  const handleCall = async (targetId: string) => {
-    setErrorMsg(null);
-    try {
-      await clientRef.current?.unlockAudio();
-      await clientRef.current?.callUser(targetId);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to start call.');
-    }
-  };
-
-  const handleJoinRoom = async (roomId: string) => {
-    setErrorMsg(null);
-    try {
-      await clientRef.current?.unlockAudio();
-      await clientRef.current?.joinRoom(roomId);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to join room.');
-    }
-  };
-
-  const handleDisplayNameChange = (name: string) => {
-    setDisplayName(name);
-    try {
-      localStorage.setItem(STORAGE_NAME_KEY, name);
-    } catch {
-      // Ignore storage error
-    }
+    setMuted(enabled);
+    clientRef.current?.setMuted(enabled);
   };
 
   const handleDeviceChange = async (deviceId: string) => {
@@ -245,92 +344,98 @@ export default function App() {
     await clientRef.current?.setAudioOptions({ [key]: value });
   };
 
+  // Initial session check loader
+  if (authChecking) {
+    return (
+      <div className="flex min-h-[100dvh] flex-col items-center justify-center gap-3 bg-[#060911] text-slate-400">
+        <Loader2 className="h-6 w-6 animate-spin text-emerald-400" />
+        <span className="text-sm">Verifying session...</span>
+      </div>
+    );
+  }
+
+  // Strictly block access until validly logged in
+  if (!selfUser) {
+    return (
+      <AuthScreen
+        onCheckPhone={(phone) => clientRef.current!.checkPhoneNumber(phone)}
+        onLogin={async (phone, passcode) => {
+          const res = await clientRef.current!.login(phone, passcode);
+          if (res.ok && res.token) await finishAuth(res.token);
+          return res;
+        }}
+        onSignup={async (phone, name, passcode) => {
+          const res = await clientRef.current!.signup(phone, name, passcode);
+          if (res.ok && res.token) await finishAuth(res.token);
+          return res;
+        }}
+      />
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-[#090d16] pb-28 text-slate-100">
-      <div className="mx-auto max-w-2xl space-y-4 px-4 py-5 sm:py-8">
-        <Header user={selfUser} connected={connected} onlineCount={onlineCount} />
+    <div className="min-h-[100dvh] bg-[#060911] text-slate-100">
+      <div className="mx-auto max-w-md space-y-4 px-4 pb-[max(2rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] sm:py-8">
+        <Header
+          user={selfUser}
+          connected={connected}
+          onlineCount={onlineCount}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onLogout={handleLogout}
+        />
 
         {errorMsg && (
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs font-medium text-rose-200">
             <span>{errorMsg}</span>
             <button
+              type="button"
               onClick={() => setErrorMsg(null)}
-              className="text-xs font-semibold uppercase text-rose-300 hover:text-white"
+              className="shrink-0 font-semibold uppercase text-rose-300 hover:text-white"
             >
-              Dismiss
+              OK
             </button>
           </div>
         )}
 
-        {/* Navigation tabs */}
-        <nav className="grid grid-cols-3 gap-1.5 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-1.5">
-          <TabButton
-            active={tab === 'call'}
-            icon={<Phone className="h-4 w-4" />}
-            label="Call by ID"
-            onClick={() => setTab('call')}
-          />
-          <TabButton
-            active={tab === 'squad'}
-            icon={<Users className="h-4 w-4" />}
-            label="Squad Room"
-            onClick={() => setTab('squad')}
-          />
-          <TabButton
-            active={tab === 'settings'}
-            icon={<Settings className="h-4 w-4" />}
-            label="Settings"
-            onClick={() => setTab('settings')}
-          />
-        </nav>
-
-        {tab === 'call' && (
-          <CallById
-            initialTargetId={urlCallId}
-            sessionMode={sessionMode}
-            remotePeer={remotePeer}
-            connected={connected}
-            onCall={handleCall}
-            onLookup={(id) => clientRef.current!.lookupUser(id)}
-            onCancel={() => clientRef.current?.leave()}
-          />
-        )}
-
-        {tab === 'squad' && (
-          <SquadRoom
-            initialRoomCode={urlRoomId}
-            sessionMode={sessionMode}
-            activeRoomId={activeRoomId}
-            selfUser={selfUser}
-            selfMuted={muted}
-            selfDeafened={deafened}
-            localSpeaking={localSpeaking}
-            participants={participants}
-            connected={connected}
-            onJoinRoom={handleJoinRoom}
-            onPeerVolumeChange={(userId, vol) => clientRef.current?.setPeerVolume(userId, vol)}
-          />
-        )}
-
-        {tab === 'settings' && (
-          <DeviceSettings
-            devices={devices}
-            selectedDeviceId={selectedDeviceId}
-            echoCancellation={echoCancellation}
-            noiseSuppression={noiseSuppression}
-            autoGainControl={autoGainControl}
-            pushToTalk={pushToTalk}
-            displayName={displayName}
-            onDisplayNameChange={handleDisplayNameChange}
-            onDeviceChange={handleDeviceChange}
-            onRefreshDevices={() => {
-              clientRef.current?.listAudioInputs().then(setDevices).catch(() => {});
-            }}
-            onToggleOption={handleAudioOption}
-            onTogglePushToTalk={handleTogglePushToTalk}
-          />
-        )}
+        <DialerView
+          connected={connected}
+          selfPhone={selfUser.userId}
+          recentCalls={recentCalls}
+          onLookup={(phone) => clientRef.current!.lookupUser(phone)}
+          onCall={handleCall}
+        />
       </div>
+
+      {sessionMode !== 'idle' && (
+        <ActiveCallView
+          mode={sessionMode}
+          selfUser={selfUser}
+          remotePeer={remotePeer}
+          participants={participants}
+          muted={muted}
+          deafened={deafened}
+          pushToTalk={pushToTalk}
+          pttActive={pttActive}
+          localSpeaking={localSpeaking}
+          toast={toast}
+          onToggleMute={handleToggleMute}
+          onToggleDeafen={handleToggleDeafen}
+          onPttDown={() => {
+            setPttActive(true);
+            setMuted(false);
+            clientRef.current?.setMuted(false);
+          }}
+          onPttUp={() => {
+            setPttActive(false);
+            setMuted(true);
+            clientRef.current?.setMuted(true);
+          }}
+          onLeave={() => clientRef.current?.leave()}
+          onLookup={(phone) => clientRef.current!.lookupUser(phone)}
+          onAddPerson={handleAddPerson}
+          onPeerVolumeChange={(userId, vol) => clientRef.current?.setPeerVolume(userId, vol)}
+        />
+      )}
 
       {incomingCall && (
         <IncomingCallModal
@@ -338,62 +443,45 @@ export default function App() {
           onAccept={async () => {
             const c = incomingCall;
             setIncomingCall(null);
+            addRecentCall({
+              phone: c.from.userId,
+              name: c.from.displayName,
+              type: c.isConference ? 'conference' : 'incoming',
+              timestamp: Date.now(),
+            });
             await clientRef.current?.unlockAudio();
             await c.accept();
           }}
           onDecline={() => {
+            addRecentCall({
+              phone: incomingCall.from.userId,
+              name: incomingCall.from.displayName,
+              type: 'missed',
+              timestamp: Date.now(),
+            });
             incomingCall.decline();
             setIncomingCall(null);
           }}
         />
       )}
 
-      <ActiveCallBar
-        mode={sessionMode}
-        muted={muted}
-        deafened={deafened}
-        pushToTalk={pushToTalk}
-        pttActive={pttActive}
-        onToggleMute={handleToggleMute}
-        onToggleDeafen={handleToggleDeafen}
-        onPttDown={() => {
-          setPttActive(true);
-          setMuted(false);
-          clientRef.current?.setMuted(false);
-        }}
-        onPttUp={() => {
-          setPttActive(false);
-          setMuted(true);
-          clientRef.current?.setMuted(true);
-        }}
-        onLeave={() => clientRef.current?.leave()}
-      />
+      {settingsOpen && (
+        <DeviceSettings
+          devices={devices}
+          selectedDeviceId={selectedDeviceId}
+          echoCancellation={echoCancellation}
+          noiseSuppression={noiseSuppression}
+          autoGainControl={autoGainControl}
+          pushToTalk={pushToTalk}
+          onDeviceChange={handleDeviceChange}
+          onRefreshDevices={() => {
+            clientRef.current?.listAudioInputs().then(setDevices).catch(() => {});
+          }}
+          onToggleOption={handleAudioOption}
+          onTogglePushToTalk={handleTogglePushToTalk}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
     </div>
-  );
-}
-
-function TabButton({
-  active,
-  icon,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      onClick={onClick}
-      className={`inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-        active
-          ? 'bg-slate-800 text-white shadow-sm'
-          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-      }`}
-    >
-      {icon}
-      <span>{label}</span>
-    </button>
   );
 }

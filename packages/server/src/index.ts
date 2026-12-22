@@ -8,7 +8,14 @@ import {
   SocketEvents,
   generateShortId,
   normalizeId,
+  normalizePhone,
+  isValidPhone,
+  isValidPasscode,
   type IceServerConfig,
+  type AuthCheckPayload,
+  type AuthSignupPayload,
+  type AuthLoginPayload,
+  type AuthVerifyPayload,
   type RegisterPayload,
   type CallInvitePayload,
   type CallRespondPayload,
@@ -30,6 +37,27 @@ interface WireMessage {
   e: string;
   d?: unknown;
   id?: number;
+}
+
+interface AccountRecord {
+  phone: string;
+  name: string;
+  salt: string;
+  passcodeHash: string;
+  createdAt: number;
+}
+
+interface PendingCall {
+  callId: string;
+  roomId: string;
+  callerId: string;
+  calleeId: string;
+  accepted: boolean;
+  isConference: boolean;
+}
+
+function hashPasscode(passcode: string, salt: string): string {
+  return crypto.createHash('sha256').update(`${salt}:${passcode}`).digest('hex');
 }
 
 function buildIceServers(): IceServerConfig[] {
@@ -57,18 +85,13 @@ function buildIceServers(): IceServerConfig[] {
   return servers;
 }
 
-interface PendingCall {
-  callId: string;
-  roomId: string;
-  callerId: string;
-  calleeId: string;
-  accepted: boolean;
-}
-
+const accounts = new Map<string, AccountRecord>();
+const sessions = new Map<string, string>(); // token -> phone
 const users = new UserRegistry();
 const rooms = new RoomManager();
 const calls = new Map<string, PendingCall>();
 const sockets = new Map<string, WebSocket>();
+const socketTokens = new Map<string, string>();
 
 const app = express();
 app.use(
@@ -83,6 +106,8 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     runtime: 'node-ws',
+    authEnabled: true,
+    registeredAccounts: accounts.size,
     onlineUsers: users.count(),
     activeRooms: rooms.countRooms(),
     turnConfigured: Boolean(process.env.TURN_URL?.trim()),
@@ -118,6 +143,39 @@ function broadcastOnlineCount(): void {
   }
 }
 
+function cleanupSocket(socketId: string): void {
+  socketTokens.delete(socketId);
+  const user = users.unregisterBySocketId(socketId);
+  if (!user) return;
+
+  const leftRooms = rooms.leaveAll(user.info.userId);
+  for (const roomId of leftRooms) {
+    emitToRoom(roomId, SocketEvents.ROOM_PEER_LEFT, { roomId, userId: user.info.userId });
+  }
+
+  for (const [callId, call] of calls.entries()) {
+    if (call.callerId === user.info.userId || call.calleeId === user.info.userId) {
+      if (call.accepted && rooms.getMembers(call.roomId).length >= 2) {
+        calls.delete(callId);
+        continue;
+      }
+      const otherId = call.callerId === user.info.userId ? call.calleeId : call.callerId;
+      const other = users.getByUserId(otherId);
+      if (other) {
+        emitTo(other.socketId, SocketEvents.CALL_ENDED, {
+          callId,
+          reason: 'offline',
+          byUserId: user.info.userId,
+          byName: user.info.displayName,
+        });
+      }
+      calls.delete(callId);
+    }
+  }
+
+  broadcastOnlineCount();
+}
+
 wss.on('connection', (ws) => {
   const socketId = crypto.randomUUID();
   sockets.set(socketId, ws);
@@ -144,22 +202,139 @@ wss.on('connection', (ws) => {
     };
 
     switch (msg.e) {
-      case SocketEvents.REGISTER: {
-        const payload = (msg.d ?? {}) as RegisterPayload;
-        const requestedId = payload.userId ? normalizeId(payload.userId) : '';
-        const userId = requestedId || generateShortId();
+      case SocketEvents.AUTH_CHECK: {
+        const payload = (msg.d ?? {}) as AuthCheckPayload;
+        const phone = normalizePhone(payload.phone ?? '');
+        if (!isValidPhone(phone)) {
+          reply({ ok: false, exists: false, error: 'Enter a valid 10-digit number.' });
+          return;
+        }
+        const acc = accounts.get(phone);
+        reply({ ok: true, exists: Boolean(acc), name: acc?.name });
+        break;
+      }
 
-        const existing = users.getByUserId(userId);
-        if (existing && existing.socketId !== socketId) {
-          reply({
-            ok: false,
-            error: `User ID "${userId}" is already connected. Try another ID.`,
-          });
+      case SocketEvents.AUTH_SIGNUP: {
+        const payload = (msg.d ?? {}) as AuthSignupPayload;
+        const phone = normalizePhone(payload.phone ?? '');
+        const name = (payload.name ?? '').trim().slice(0, 32);
+        const passcode = (payload.passcode ?? '').trim();
+
+        if (!isValidPhone(phone)) {
+          reply({ ok: false, error: 'Phone number must be exactly 10 digits.' });
+          return;
+        }
+        if (name.length < 2) {
+          reply({ ok: false, error: 'Please enter your name (at least 2 characters).' });
+          return;
+        }
+        if (!isValidPasscode(passcode)) {
+          reply({ ok: false, error: 'Passcode must be exactly 4 digits.' });
+          return;
+        }
+        if (accounts.has(phone)) {
+          reply({ ok: false, error: 'This number is already registered. Please log in.' });
           return;
         }
 
-        const displayName = (payload.displayName ?? '').trim().slice(0, 32) || userId;
+        const salt = crypto.randomBytes(16).toString('hex');
+        accounts.set(phone, {
+          phone,
+          name,
+          salt,
+          passcodeHash: hashPasscode(passcode, salt),
+          createdAt: Date.now(),
+        });
+        const token = crypto.randomBytes(24).toString('hex');
+        sessions.set(token, phone);
+        reply({ ok: true, token, user: { phone, name } });
+        break;
+      }
+
+      case SocketEvents.AUTH_LOGIN: {
+        const payload = (msg.d ?? {}) as AuthLoginPayload;
+        const phone = normalizePhone(payload.phone ?? '');
+        const passcode = (payload.passcode ?? '').trim();
+
+        if (!isValidPhone(phone) || !isValidPasscode(passcode)) {
+          reply({ ok: false, error: 'Enter a valid 10-digit number and 4-digit passcode.' });
+          return;
+        }
+        const acc = accounts.get(phone);
+        if (!acc) {
+          reply({ ok: false, error: 'Number not found. Create an account instead.' });
+          return;
+        }
+        if (hashPasscode(passcode, acc.salt) !== acc.passcodeHash) {
+          reply({ ok: false, error: 'Incorrect 4-digit passcode.' });
+          return;
+        }
+        const token = crypto.randomBytes(24).toString('hex');
+        sessions.set(token, phone);
+        reply({ ok: true, token, user: { phone: acc.phone, name: acc.name } });
+        break;
+      }
+
+      case SocketEvents.AUTH_VERIFY: {
+        const payload = (msg.d ?? {}) as AuthVerifyPayload;
+        const phone = sessions.get(payload.token ?? '');
+        const acc = phone ? accounts.get(phone) : undefined;
+        if (!acc) {
+          reply({ ok: false, error: 'Session expired. Please log in again.' });
+          return;
+        }
+        reply({ ok: true, token: payload.token, user: { phone: acc.phone, name: acc.name } });
+        break;
+      }
+
+      case SocketEvents.AUTH_LOGOUT: {
+        const payload = (msg.d ?? {}) as AuthVerifyPayload;
+        const token = payload.token || socketTokens.get(socketId);
+        if (token) sessions.delete(token);
+        cleanupSocket(socketId);
+        reply({ ok: true });
+        break;
+      }
+
+      case SocketEvents.REGISTER: {
+        const payload = (msg.d ?? {}) as RegisterPayload;
         const gameId = (payload.gameId ?? 'standalone').trim().slice(0, 48) || 'standalone';
+
+        let userId: string;
+        let displayName: string;
+        let authenticated = false;
+
+        if (payload.authToken) {
+          const phone = sessions.get(payload.authToken);
+          const acc = phone ? accounts.get(phone) : undefined;
+          if (!acc) {
+            reply({ ok: false, authInvalid: true, error: 'Invalid or expired login session.' });
+            return;
+          }
+          userId = acc.phone;
+          displayName = acc.name;
+          authenticated = true;
+          socketTokens.set(socketId, payload.authToken);
+        } else if (gameId !== 'standalone') {
+          const requestedId = payload.userId ? normalizeId(payload.userId) : '';
+          userId = requestedId || generateShortId();
+          displayName = (payload.displayName ?? '').trim().slice(0, 32) || userId;
+        } else {
+          reply({ ok: false, authInvalid: true, error: 'Please log in with your 10-digit number and passcode.' });
+          return;
+        }
+
+        const existing = users.getByUserId(userId);
+        if (existing && existing.socketId !== socketId) {
+          if (authenticated) {
+            const oldWs = sockets.get(existing.socketId);
+            cleanupSocket(existing.socketId);
+            oldWs?.close(1000, 'replaced_by_new_session');
+          } else {
+            reply({ ok: false, error: `User ID "${userId}" is already connected.` });
+            return;
+          }
+        }
 
         const record = users.register(socketId, {
           userId,
@@ -167,6 +342,7 @@ wss.on('connection', (ws) => {
           gameId,
           muted: false,
           deafened: false,
+          authenticated,
         });
 
         broadcastOnlineCount();
@@ -175,49 +351,83 @@ wss.on('connection', (ws) => {
       }
 
       case SocketEvents.USER_LOOKUP: {
-        const target = users.getByUserId(normalizeId(String(msg.d ?? '')));
-        reply({ ok: true, online: Boolean(target), user: target?.info });
+        const caller = users.getBySocketId(socketId);
+        if (!caller?.info.authenticated) {
+          reply({ ok: false, online: false, error: 'Please log in first.' });
+          return;
+        }
+        const cleaned = normalizePhone(String(msg.d ?? ''));
+        const idToLookup = isValidPhone(cleaned) ? cleaned : normalizeId(String(msg.d ?? ''));
+        const acc = isValidPhone(idToLookup) ? accounts.get(idToLookup) : undefined;
+        const target = users.getByUserId(idToLookup);
+        reply({
+          ok: true,
+          exists: Boolean(acc || target),
+          online: Boolean(target),
+          name: target?.info.displayName ?? acc?.name,
+          user: target?.info,
+        });
         break;
       }
 
       case SocketEvents.CALL_INVITE: {
         const caller = users.getBySocketId(socketId);
-        if (!caller) {
-          reply({ ok: false, error: 'Not registered yet.' });
+        if (!caller?.info.authenticated) {
+          reply({ ok: false, error: 'Please log in before making a call.' });
           return;
         }
         const payload = (msg.d ?? {}) as CallInvitePayload;
-        const targetId = normalizeId(payload.targetUserId ?? '');
-        if (!targetId) {
-          reply({ ok: false, error: 'Please enter a valid User ID.' });
+        const cleaned = normalizePhone(payload.targetUserId ?? '');
+        const targetId = isValidPhone(cleaned) ? cleaned : normalizeId(payload.targetUserId ?? '');
+        if (!targetId || (caller.info.gameId === 'standalone' && !isValidPhone(targetId))) {
+          reply({ ok: false, error: 'Enter a valid 10-digit phone number.' });
           return;
         }
         if (targetId === caller.info.userId) {
-          reply({ ok: false, error: 'You cannot call yourself.' });
+          reply({ ok: false, error: 'You cannot call your own number.' });
           return;
         }
         const callee = users.getByUserId(targetId);
         if (!callee) {
-          reply({ ok: false, error: `User "${targetId}" is offline or not found.` });
+          const acc = accounts.get(targetId);
+          reply({
+            ok: false,
+            error: acc
+              ? `${acc.name} (${targetId}) is currently offline.`
+              : `No user found with number ${targetId}.`,
+          });
           return;
         }
 
+        const isConference = Boolean(payload.roomId);
+        const roomId = payload.roomId ? normalizeId(payload.roomId) : `CALL-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+        if (isConference && rooms.getMembers(roomId).includes(callee.info.userId)) {
+          reply({ ok: false, error: `${callee.info.displayName} is already in this call.` });
+          return;
+        }
+
+        const existingParticipants = isConference
+          ? rooms.getPeersInfo(roomId, '', (id) => users.getByUserId(id)?.info)
+          : [caller.info];
+
         const callId = crypto.randomUUID();
-        const roomId = `CALL-${callId.slice(0, 8).toUpperCase()}`;
         calls.set(callId, {
           callId,
           roomId,
           callerId: caller.info.userId,
           calleeId: callee.info.userId,
           accepted: false,
+          isConference,
         });
 
         emitTo(callee.socketId, SocketEvents.CALL_INCOMING, {
           callId,
           roomId,
           from: caller.info,
+          isConference,
+          existingParticipants,
         });
-        reply({ ok: true, callId, roomId });
+        reply({ ok: true, callId, roomId, target: callee.info });
         break;
       }
 
@@ -239,6 +449,7 @@ wss.on('connection', (ws) => {
           callId: call.callId,
           roomId: call.roomId,
           peer: callee.info,
+          isConference: call.isConference,
         });
         break;
       }
@@ -255,6 +466,7 @@ wss.on('connection', (ws) => {
             callId: call.callId,
             reason: 'declined',
             byUserId: callee.info.userId,
+            byName: callee.info.displayName,
           });
         }
         calls.delete(call.callId);
@@ -267,13 +479,20 @@ wss.on('connection', (ws) => {
         const call = calls.get(payload.callId);
         if (!actor || !call) return;
 
+        const remainingOthers = rooms.getMembers(call.roomId).filter((id) => id !== actor.info.userId);
+        if (call.accepted && remainingOthers.length >= 2) {
+          calls.delete(call.callId);
+          return;
+        }
+
         const otherId = actor.info.userId === call.callerId ? call.calleeId : call.callerId;
         const other = users.getByUserId(otherId);
-        if (other) {
+        if (other && (!call.accepted || remainingOthers.length <= 1)) {
           emitTo(other.socketId, SocketEvents.CALL_ENDED, {
             callId: call.callId,
             reason: call.accepted ? 'hangup' : 'cancelled',
             byUserId: actor.info.userId,
+            byName: actor.info.displayName,
           });
         }
         calls.delete(call.callId);
@@ -293,13 +512,16 @@ wss.on('connection', (ws) => {
           return;
         }
 
+        const alreadyIn = rooms.getMembers(roomId).includes(user.info.userId);
         rooms.join(roomId, user.info.userId);
         const existingPeers = rooms.getPeersInfo(
           roomId,
           user.info.userId,
           (id) => users.getByUserId(id)?.info,
         );
-        emitToRoom(roomId, SocketEvents.ROOM_PEER_JOINED, { roomId, peer: user.info }, socketId);
+        if (!alreadyIn) {
+          emitToRoom(roomId, SocketEvents.ROOM_PEER_JOINED, { roomId, peer: user.info }, socketId);
+        }
         reply({ ok: true, roomId, peers: existingPeers });
         break;
       }
@@ -359,30 +581,7 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     sockets.delete(socketId);
-    const user = users.unregisterBySocketId(socketId);
-    if (!user) return;
-
-    const leftRooms = rooms.leaveAll(user.info.userId);
-    for (const roomId of leftRooms) {
-      emitToRoom(roomId, SocketEvents.ROOM_PEER_LEFT, { roomId, userId: user.info.userId });
-    }
-
-    for (const [callId, call] of calls.entries()) {
-      if (call.callerId === user.info.userId || call.calleeId === user.info.userId) {
-        const otherId = call.callerId === user.info.userId ? call.calleeId : call.callerId;
-        const other = users.getByUserId(otherId);
-        if (other) {
-          emitTo(other.socketId, SocketEvents.CALL_ENDED, {
-            callId,
-            reason: 'offline',
-            byUserId: user.info.userId,
-          });
-        }
-        calls.delete(callId);
-      }
-    }
-
-    broadcastOnlineCount();
+    cleanupSocket(socketId);
   });
 });
 
