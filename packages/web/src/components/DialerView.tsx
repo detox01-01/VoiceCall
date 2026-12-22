@@ -1,4 +1,4 @@
-import { Clock, Delete, Grid3X3, Loader2, Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Users } from 'lucide-react';
+import { Clock, Delete, Loader2, Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Users } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatPhone, isValidPhone, normalizePhone, type LookupUserAck } from '@voicecall/sdk';
 
@@ -17,8 +17,6 @@ interface DialerViewProps {
   onCall: (phone: string, knownName?: string) => Promise<void>;
 }
 
-const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'];
-
 function timeAgo(ts: number): string {
   const diffSec = Math.floor((Date.now() - ts) / 1000);
   if (diffSec < 60) return 'Just now';
@@ -29,7 +27,6 @@ function timeAgo(ts: number): string {
 
 export function DialerView({ connected, selfPhone, recentCalls, onLookup, onCall }: DialerViewProps) {
   const [phone, setPhone] = useState('');
-  const [showPad, setShowPad] = useState(true);
   const [checking, setChecking] = useState(false);
   const [calling, setCalling] = useState(false);
   const [status, setStatus] = useState<{
@@ -74,23 +71,6 @@ export function DialerView({ connected, selfPhone, recentCalls, onLookup, onCall
     };
   }, [phone, connected, selfPhone, onLookup]);
 
-  // Support physical keyboard digits & Backspace on laptops when custom pad is shown
-  useEffect(() => {
-    if (!showPad) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const el = e.target as HTMLElement | null;
-      const isDialerInput = el?.getAttribute('data-dialer-input') === 'true';
-      if (!isDialerInput && (el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?.tagName === 'SELECT')) return;
-      if (/^\d$/.test(e.key)) {
-        setPhone((prev) => (prev.length < 10 ? prev + e.key : prev));
-      } else if (e.key === 'Backspace') {
-        setPhone((prev) => prev.slice(0, -1));
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showPad]);
-
   const handleCall = async (num = phone, knownName?: string) => {
     const cleaned = normalizePhone(num);
     if (!isValidPhone(cleaned) || cleaned === selfPhone) return;
@@ -102,150 +82,114 @@ export function DialerView({ connected, selfPhone, recentCalls, onLookup, onCall
     }
   };
 
-  const appendDigit = (digit: string) => {
-    if (!/^\d$/.test(digit) || phone.length >= 10) return;
-    setPhone((prev) => prev + digit);
-  };
-
-  const backspace = () => {
-    setPhone((prev) => prev.slice(0, -1));
-  };
-
   const isSelf = phone === selfPhone;
   const canCall = connected && isValidPhone(phone) && !isSelf && !calling && (status?.online ?? true);
 
   return (
     <div className="space-y-4">
       {/* Main Dialer Card */}
-      <section className="rounded-3xl border border-slate-800/80 bg-slate-900/65 p-5 backdrop-blur-md">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-            Dial a Number
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowPad((p) => !p)}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-400 transition hover:bg-slate-800 hover:text-white"
-          >
-            <Grid3X3 className="h-3.5 w-3.5" />
-            {showPad ? 'Hide pad' : 'Keypad'}
-          </button>
-        </div>
-
-        {/* Display / Input */}
-        <div className="mt-3 flex items-center gap-2 rounded-2xl border border-slate-800 bg-slate-950/80 px-4 py-3">
-          <input
-            type="tel"
-            data-dialer-input="true"
-            inputMode={showPad ? 'none' : 'numeric'}
-            readOnly={showPad}
-            value={phone}
-            onChange={(e) => setPhone(normalizePhone(e.target.value))}
-            onPaste={(e) => {
-              const pasted = normalizePhone(e.clipboardData.getData('text'));
-              if (pasted) {
-                e.preventDefault();
-                setPhone(pasted);
-              }
-            }}
-            placeholder="Enter 10-digit number"
-            maxLength={10}
-            aria-label="10-digit phone number to call"
-            className="w-full bg-transparent text-center font-mono text-2xl font-semibold tracking-[0.14em] text-white placeholder:font-sans placeholder:text-base placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-600 focus:outline-none"
-          />
-          {phone && (
-            <button
-              type="button"
-              onClick={backspace}
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-800 hover:text-white active:scale-95"
-              aria-label="Delete digit"
-            >
-              <Delete className="h-5 w-5" />
-            </button>
-          )}
-        </div>
-
-        {/* Live Online Status Pill */}
-        <div className="mt-3 flex min-h-[36px] items-center justify-center">
-          {checking && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-slate-400">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              Checking availability...
-            </span>
-          )}
-          {!checking && status && (
-            <div
-              className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium ${
-                isSelf
-                  ? 'border-slate-700 bg-slate-800/70 text-slate-300'
-                  : status.online
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                    : status.exists
-                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
-                      : 'border-slate-700 bg-slate-950/70 text-slate-400'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  isSelf
-                    ? 'bg-slate-400'
-                    : status.online
-                      ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
-                      : status.exists
-                        ? 'bg-amber-400'
-                        : 'bg-slate-600'
-                }`}
-              />
-              {isSelf
-                ? 'That is your own number'
-                : status.online
-                  ? `${status.name || 'User'} · Online`
-                  : status.exists
-                    ? `${status.name || 'User'} · Offline`
-                    : 'No account found with this number'}
-            </div>
-          )}
-          {!checking && !status && phone.length > 0 && phone.length < 10 && (
-            <span className="text-xs text-slate-500">{10 - phone.length} more digit{10 - phone.length === 1 ? '' : 's'}</span>
-          )}
-        </div>
-
-        {/* Touch Keypad */}
-        {showPad && (
-          <div className="mx-auto mt-3 grid max-w-[280px] grid-cols-3 gap-2.5">
-            {KEYS.map((key) => {
-              const isDigit = /^\d$/.test(key);
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => appendDigit(key)}
-                  disabled={!isDigit}
-                  className={`flex h-14 items-center justify-center rounded-2xl text-xl font-semibold transition active:scale-95 ${
-                    isDigit
-                      ? 'border border-slate-800/90 bg-slate-950/70 text-white hover:bg-slate-800/90'
-                      : 'border border-transparent bg-transparent text-slate-700'
-                  }`}
-                >
-                  {key}
-                </button>
-              );
-            })}
+      <section className="rounded-3xl border border-slate-800/80 bg-slate-900/65 p-5 sm:p-6 backdrop-blur-md">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (canCall) void handleCall(phone, status?.name);
+          }}
+        >
+          <div className="flex items-center justify-between">
+            <label htmlFor="dialer-number" className="text-xs font-medium uppercase tracking-wider text-slate-400">
+              Enter 10-Digit Number
+            </label>
+            <span className="font-mono text-xs text-slate-500">{phone.length}/10</span>
           </div>
-        )}
 
-        {/* Primary Call Button */}
-        <div className="mt-5 flex justify-center">
+          {/* Native Phone Number Input */}
+          <div className="mt-3 flex items-center gap-2 rounded-2xl border border-slate-700/80 bg-slate-950/80 px-4 py-3.5 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/20">
+            <input
+              id="dialer-number"
+              type="tel"
+              inputMode="numeric"
+              autoComplete="tel"
+              value={phone}
+              onChange={(e) => setPhone(normalizePhone(e.target.value))}
+              placeholder="98765 43210"
+              maxLength={10}
+              className="w-full bg-transparent text-center font-mono text-2xl font-semibold tracking-[0.14em] text-white placeholder:font-sans placeholder:text-base placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-600 focus:outline-none"
+            />
+            {phone && (
+              <button
+                type="button"
+                onClick={() => setPhone('')}
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-800 hover:text-white active:scale-95"
+                aria-label="Clear number"
+                title="Clear number"
+              >
+                <Delete className="h-5 w-5" />
+              </button>
+            )}
+          </div>
+
+          {/* Live Online Status Pill */}
+          <div className="mt-3.5 flex min-h-[36px] items-center justify-center">
+            {checking && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-slate-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Checking availability...
+              </span>
+            )}
+            {!checking && status && (
+              <div
+                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium ${
+                  isSelf
+                    ? 'border-slate-700 bg-slate-800/70 text-slate-300'
+                    : status.online
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                      : status.exists
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                        : 'border-slate-700 bg-slate-950/70 text-slate-400'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    isSelf
+                      ? 'bg-slate-400'
+                      : status.online
+                        ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                        : status.exists
+                          ? 'bg-amber-400'
+                          : 'bg-slate-600'
+                  }`}
+                />
+                {isSelf
+                  ? 'That is your own number'
+                  : status.online
+                    ? `${status.name || 'User'} · Online`
+                    : status.exists
+                      ? `${status.name || 'User'} · Offline`
+                      : 'No account found with this number'}
+              </div>
+            )}
+            {!checking && !status && phone.length === 0 && (
+              <span className="text-xs text-slate-500">
+                Type a number to check if they&apos;re online
+              </span>
+            )}
+            {!checking && !status && phone.length > 0 && phone.length < 10 && (
+              <span className="text-xs text-slate-500">
+                {10 - phone.length} more digit{10 - phone.length === 1 ? '' : 's'}
+              </span>
+            )}
+          </div>
+
+          {/* Primary Call Button */}
           <button
-            type="button"
-            onClick={() => handleCall(phone, status?.name)}
+            type="submit"
             disabled={!canCall}
-            className="inline-flex h-14 w-full max-w-[280px] items-center justify-center gap-2.5 rounded-2xl bg-emerald-500 text-base font-semibold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none active:scale-[0.98]"
+            className="mt-4 inline-flex h-14 w-full items-center justify-center gap-2.5 rounded-2xl bg-emerald-500 text-base font-semibold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none active:scale-[0.98]"
           >
             {calling ? <Loader2 className="h-5 w-5 animate-spin" /> : <Phone className="h-5 w-5" />}
             {calling ? 'Calling...' : status?.online && status.name && !isSelf ? `Call ${status.name}` : 'Call'}
           </button>
-        </div>
+        </form>
       </section>
 
       {/* Recent Calls */}
