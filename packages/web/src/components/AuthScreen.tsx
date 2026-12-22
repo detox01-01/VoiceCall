@@ -168,7 +168,7 @@ export function AuthScreen({ onCheckPhone, onLogin, onSignup }: AuthScreenProps)
               <button
                 type="submit"
                 disabled={busy || phone.length !== 10}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45 active:scale-[0.99]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 active:scale-[0.99]"
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                 Continue
@@ -213,10 +213,10 @@ export function AuthScreen({ onCheckPhone, onLogin, onSignup }: AuthScreenProps)
                     setPasscode(e.target.value.replace(/\D/g, '').slice(0, 4));
                     setError(null);
                   }}
-                  placeholder="••••"
                   maxLength={4}
                   autoFocus
-                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-3.5 text-center font-mono text-2xl tracking-[0.55em] text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  placeholder="4-digit PIN"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-3.5 text-center font-mono text-2xl tracking-[0.55em] text-white placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
 
@@ -225,7 +225,7 @@ export function AuthScreen({ onCheckPhone, onLogin, onSignup }: AuthScreenProps)
               <button
                 type="submit"
                 disabled={busy || passcode.length !== 4}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45 active:scale-[0.99]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 active:scale-[0.99]"
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                 Sign In
@@ -288,10 +288,10 @@ export function AuthScreen({ onCheckPhone, onLogin, onSignup }: AuthScreenProps)
                     setPasscode(e.target.value.replace(/\D/g, '').slice(0, 4));
                     setError(null);
                   }}
-                  placeholder="••••"
+                  placeholder="4-digit PIN"
                   maxLength={4}
                   autoFocus={name.trim().length >= 2}
-                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-3.5 text-center font-mono text-2xl tracking-[0.55em] text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-3.5 text-center font-mono text-2xl tracking-[0.55em] text-white placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
                 />
                 <p className="mt-1.5 text-[11px] text-slate-500">
                   Remember this passcode — you&apos;ll need it to log in on other devices.
@@ -303,7 +303,7 @@ export function AuthScreen({ onCheckPhone, onLogin, onSignup }: AuthScreenProps)
               <button
                 type="submit"
                 disabled={busy || name.trim().length < 2 || passcode.length !== 4}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45 active:scale-[0.99]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 active:scale-[0.99]"
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                 Create Account & Enter
