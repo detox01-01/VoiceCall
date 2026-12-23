@@ -1,0 +1,47 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/android/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build VoiceCall APK
+        working-directory: packages/android
+        run: gradle assembleRelease --no-daemon
+
+      - name: Prepare APK artifact
+        run: cp packages/android/app/build/outputs/apk/release/app-release.apk VoiceCall.apk
+
+      - name: Publish to GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: VoiceCall Android App (v1.0.0)
+          body: |
+            Installable **VoiceCall Android App (APK)** with background Foreground Service ringing.
+            - Rings with default ringtone, vibration & Answer/Decline controls even when screen is off or locked.
+            - Direct download link used by the **App** button on https://voicecall-xi.vercel.app/.
+          files: VoiceCall.apk

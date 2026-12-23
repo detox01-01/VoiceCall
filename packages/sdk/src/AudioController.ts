@@ -19,6 +19,7 @@ interface RemoteAudioEntry {
 }
 
 const SPEAKING_THRESHOLD = 0.045;
+const DEFAULT_PEER_VOLUME = 0.6;
 
 export class AudioController {
   private audioCtx: AudioContext | null = null;
@@ -160,7 +161,7 @@ export class AudioController {
   }
 
   getPeerVolume(userId: string): number {
-    return this.remoteEntries.get(userId)?.volume ?? 1;
+    return this.remoteEntries.get(userId)?.volume ?? DEFAULT_PEER_VOLUME;
   }
 
   attachRemoteStream(userId: string, stream: MediaStream): void {
@@ -174,7 +175,7 @@ export class AudioController {
     audioEl.srcObject = stream;
     audioEl.autoplay = true;
     audioEl.setAttribute('playsinline', 'true');
-    audioEl.volume = 1;
+    audioEl.volume = DEFAULT_PEER_VOLUME;
     audioEl.muted = this.deafened;
     audioEl.play().catch(() => {
       // Mobile browser may wait for next user gesture / unlockAudio()
@@ -183,7 +184,7 @@ export class AudioController {
     const entry: RemoteAudioEntry = {
       stream,
       audioEl,
-      volume: 1,
+      volume: DEFAULT_PEER_VOLUME,
       lastSpeaking: false,
     };
 

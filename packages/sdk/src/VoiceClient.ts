@@ -568,7 +568,7 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
       ...peer,
       isSpeaking: existing?.isSpeaking ?? false,
       speakingLevel: existing?.speakingLevel ?? 0,
-      volume: existing?.volume ?? 1,
+      volume: existing?.volume ?? 0.6,
       connectionState: existing?.connectionState ?? 'connecting',
     });
     this.emitParticipants();

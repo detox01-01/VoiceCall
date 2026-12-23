@@ -193,6 +193,13 @@ export class SignalingHub extends DurableObject<Env> {
         call_id TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS contacts (
+        owner_phone TEXT NOT NULL,
+        contact_phone TEXT NOT NULL,
+        contact_name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (owner_phone, contact_phone)
+      );
     `);
   }
 
@@ -302,6 +309,75 @@ export class SignalingHub extends DurableObject<Env> {
         },
         { headers },
       );
+    }
+
+    if (url.pathname === '/api/contacts/list' && request.method === 'POST') {
+      const body = (await request.json().catch(() => null)) as { authToken?: string } | null;
+      const user = this.getSessionUser(body?.authToken ?? '');
+      if (!user) {
+        return Response.json({ ok: false, error: 'Unauthorized.' }, { status: 401, headers });
+      }
+      const rows = this.ctx.storage.sql
+        .exec(
+          'SELECT contact_phone, contact_name, created_at FROM contacts WHERE owner_phone = ? ORDER BY contact_name COLLATE NOCASE ASC',
+          user.phone,
+        )
+        .toArray() as unknown as Array<{ contact_phone: string; contact_name: string; created_at: number }>;
+      const contacts = rows.map((r) => {
+        const onlineEntry = this.findByUserId(r.contact_phone);
+        const account = this.getUserRow(r.contact_phone);
+        return {
+          phone: r.contact_phone,
+          name: r.contact_name,
+          accountName: onlineEntry?.info.displayName ?? account?.name,
+          online: Boolean(onlineEntry),
+          exists: Boolean(account || onlineEntry),
+          createdAt: Number(r.created_at),
+        };
+      });
+      return Response.json({ ok: true, contacts }, { headers });
+    }
+
+    if (url.pathname === '/api/contacts/save' && request.method === 'POST') {
+      const body = (await request.json().catch(() => null)) as { authToken?: string; phone?: string; name?: string } | null;
+      const user = this.getSessionUser(body?.authToken ?? '');
+      if (!user) {
+        return Response.json({ ok: false, error: 'Unauthorized.' }, { status: 401, headers });
+      }
+      const contactPhone = normalizePhone(body?.phone ?? '');
+      const contactName = (body?.name ?? '').trim().slice(0, 32);
+      if (!isValidPhone(contactPhone)) {
+        return Response.json({ ok: false, error: 'Phone number must be exactly 10 digits.' }, { status: 400, headers });
+      }
+      if (contactPhone === user.phone) {
+        return Response.json({ ok: false, error: 'You cannot save your own number.' }, { status: 400, headers });
+      }
+      if (contactName.length < 1) {
+        return Response.json({ ok: false, error: 'Please enter a contact name.' }, { status: 400, headers });
+      }
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO contacts (owner_phone, contact_phone, contact_name, created_at) VALUES (?, ?, ?, ?)',
+        user.phone,
+        contactPhone,
+        contactName,
+        Date.now(),
+      );
+      return Response.json({ ok: true }, { headers });
+    }
+
+    if (url.pathname === '/api/contacts/delete' && request.method === 'POST') {
+      const body = (await request.json().catch(() => null)) as { authToken?: string; phone?: string } | null;
+      const user = this.getSessionUser(body?.authToken ?? '');
+      if (!user) {
+        return Response.json({ ok: false, error: 'Unauthorized.' }, { status: 401, headers });
+      }
+      const contactPhone = normalizePhone(body?.phone ?? '');
+      this.ctx.storage.sql.exec(
+        'DELETE FROM contacts WHERE owner_phone = ? AND contact_phone = ?',
+        user.phone,
+        contactPhone,
+      );
+      return Response.json({ ok: true }, { headers });
     }
 
     if (url.pathname === '/ws' || url.pathname === '/') {

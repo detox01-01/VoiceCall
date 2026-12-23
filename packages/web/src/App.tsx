@@ -26,10 +26,24 @@ import {
   getPushState,
   type PushState,
 } from './utils/pushNotifications';
+import {
+  deleteContact,
+  fetchContacts,
+  loadCachedContacts,
+  saveCachedContacts,
+  saveContact,
+  type SavedContact,
+} from './utils/contactsApi';
 
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+interface VoiceCallNativeBridge {
+  isNativeApp?: () => boolean;
+  startBackgroundService?: (authToken: string, serverUrl: string) => void;
+  stopBackgroundService?: () => void;
+  dismissIncomingCall?: () => void;
+}
+
+function getNativeBridge(): VoiceCallNativeBridge | undefined {
+  return (window as unknown as { VoiceCallNative?: VoiceCallNativeBridge }).VoiceCallNative;
 }
 
 const SESSION_TOKEN_KEY = 'voicecall_session_token';
@@ -86,6 +100,8 @@ export default function App() {
   const [participants, setParticipants] = useState<ParticipantState[]>([]);
   const [incomingCall, setIncomingCall] = useState<IncomingCallHandle | null>(null);
   const [recentCalls, setRecentCalls] = useState<RecentCall[]>(() => loadRecentCalls());
+  const [contacts, setContacts] = useState<SavedContact[]>([]);
+  const isNativeApp = Boolean(getNativeBridge()?.isNativeApp?.());
 
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
@@ -101,7 +117,6 @@ export default function App() {
   const [autoGainControl, setAutoGainControl] = useState(true);
   const [pushToTalk, setPushToTalk] = useState(false);
   const [pttActive, setPttActive] = useState(false);
-  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [pushState, setPushState] = useState<PushState>('disabled');
   const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
 
@@ -256,23 +271,12 @@ export default function App() {
     const onOnline = () => {
       void clientRef.current?.reconnectNow();
     };
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setInstallPrompt(e as BeforeInstallPromptEvent);
-    };
-    const onAppInstalled = () => {
-      setInstallPrompt(null);
-    };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('online', onOnline);
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
-    window.addEventListener('appinstalled', onAppInstalled);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('online', onOnline);
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      window.removeEventListener('appinstalled', onAppInstalled);
     };
   }, []);
 
@@ -295,13 +299,6 @@ export default function App() {
       stopCallKeepAlive();
     };
   }, [sessionMode, participants.length, participants[0]?.displayName, remotePeer?.displayName]);
-
-  const handleInstallApp = async () => {
-    if (!installPrompt) return;
-    await installPrompt.prompt();
-    const { outcome } = await installPrompt.userChoice;
-    if (outcome === 'accepted') setInstallPrompt(null);
-  };
 
   useEffect(() => {
     if (!selfUser) return;
@@ -370,14 +367,68 @@ export default function App() {
     await clientRef.current?.connect(token);
   };
 
-  const handleLogout = async () => {
-    const token = (() => {
-      try {
-        return localStorage.getItem(SESSION_TOKEN_KEY) || '';
-      } catch {
-        return '';
+  const getServerUrl = () =>
+    (import.meta.env.VITE_SIGNALING_URL as string | undefined) || window.location.origin;
+
+  const getSavedToken = () => {
+    try {
+      return localStorage.getItem(SESSION_TOKEN_KEY) || '';
+    } catch {
+      return '';
+    }
+  };
+
+  const refreshContacts = useCallback(async (ownerPhone?: string) => {
+    const token = getSavedToken();
+    const phone = ownerPhone || selfUser?.userId;
+    if (!token || !phone) return;
+    try {
+      const res = await fetchContacts(getServerUrl(), token);
+      if (res.ok && res.contacts) {
+        setContacts(res.contacts);
+        saveCachedContacts(phone, res.contacts);
       }
-    })();
+    } catch {
+      // Keep cached contacts if offline
+    }
+  }, [selfUser?.userId]);
+
+  useEffect(() => {
+    if (!selfUser) {
+      setContacts([]);
+      return;
+    }
+    setContacts(loadCachedContacts(selfUser.userId));
+    void refreshContacts(selfUser.userId);
+    const token = getSavedToken();
+    if (token) {
+      getNativeBridge()?.startBackgroundService?.(token, getServerUrl());
+    }
+  }, [selfUser, refreshContacts]);
+
+  const handleSaveContact = async (phone: string, name: string) => {
+    const token = getSavedToken();
+    if (!token || !selfUser) throw new Error('Not logged in.');
+    const res = await saveContact(getServerUrl(), token, phone, name);
+    if (!res.ok) throw new Error(res.error || 'Could not save contact.');
+    showToast(`Saved ${name}`);
+    await refreshContacts(selfUser.userId);
+  };
+
+  const handleDeleteContact = async (phone: string) => {
+    const token = getSavedToken();
+    if (!token || !selfUser) return;
+    await deleteContact(getServerUrl(), token, phone);
+    setContacts((prev) => {
+      const next = prev.filter((c) => c.phone !== phone);
+      saveCachedContacts(selfUser.userId, next);
+      return next;
+    });
+  };
+
+  const handleLogout = async () => {
+    const token = getSavedToken();
+    getNativeBridge()?.stopBackgroundService?.();
     await clientRef.current?.logout(token);
     try {
       localStorage.removeItem(SESSION_TOKEN_KEY);
@@ -386,6 +437,7 @@ export default function App() {
     }
     setSelfUser(null);
     setConnected(false);
+    setContacts([]);
     setSessionMode('idle');
     setParticipants([]);
     setIncomingCall(null);
@@ -491,8 +543,7 @@ export default function App() {
           user={selfUser}
           connected={connected}
           onlineCount={onlineCount}
-          canInstall={Boolean(installPrompt)}
-          onInstall={handleInstallApp}
+          isNativeApp={isNativeApp}
           onOpenSettings={() => setSettingsOpen(true)}
           onLogout={handleLogout}
         />
@@ -539,9 +590,13 @@ export default function App() {
         <DialerView
           connected={connected}
           selfPhone={selfUser.userId}
+          contacts={contacts}
           recentCalls={recentCalls}
           onLookup={(phone) => clientRef.current!.lookupUser(phone)}
           onCall={handleCall}
+          onRefreshContacts={() => refreshContacts(selfUser.userId)}
+          onSaveContact={handleSaveContact}
+          onDeleteContact={handleDeleteContact}
         />
       </div>
 
@@ -551,6 +606,8 @@ export default function App() {
           selfUser={selfUser}
           remotePeer={remotePeer}
           participants={participants}
+          contacts={contacts}
+          recentCalls={recentCalls}
           muted={muted}
           deafened={deafened}
           pushToTalk={pushToTalk}
@@ -582,6 +639,7 @@ export default function App() {
           onAccept={async () => {
             const c = incomingCall;
             setIncomingCall(null);
+            getNativeBridge()?.dismissIncomingCall?.();
             addRecentCall({
               phone: c.from.userId,
               name: c.from.displayName,
@@ -592,6 +650,7 @@ export default function App() {
             await c.accept();
           }}
           onDecline={() => {
+            getNativeBridge()?.dismissIncomingCall?.();
             addRecentCall({
               phone: incomingCall.from.userId,
               name: incomingCall.from.displayName,

@@ -2,17 +2,26 @@ import { Check, Copy, Download, LogOut, Phone, Settings } from 'lucide-react';
 import { useState } from 'react';
 import { formatPhone, type PeerInfo } from '@voicecall/sdk';
 
+export const ANDROID_APK_URL =
+  'https://github.com/detox01-01/VoiceCall/releases/latest/download/VoiceCall.apk';
+
 interface HeaderProps {
   user: PeerInfo;
   connected: boolean;
   onlineCount: number;
-  canInstall?: boolean;
-  onInstall?: () => void;
+  isNativeApp: boolean;
   onOpenSettings: () => void;
   onLogout: () => void;
 }
 
-export function Header({ user, connected, onlineCount, canInstall, onInstall, onOpenSettings, onLogout }: HeaderProps) {
+export function Header({
+  user,
+  connected,
+  onlineCount,
+  isNativeApp,
+  onOpenSettings,
+  onLogout,
+}: HeaderProps) {
   const [copied, setCopied] = useState(false);
 
   const copyNumber = async () => {
@@ -22,7 +31,7 @@ export function Header({ user, connected, onlineCount, canInstall, onInstall, on
   };
 
   return (
-    <header className="flex items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/70 px-4 py-3 backdrop-blur-md">
+    <header className="flex items-center justify-between gap-2.5 rounded-2xl border border-slate-800/80 bg-slate-900/70 px-3.5 py-3 backdrop-blur-md">
       <div className="flex min-w-0 items-center gap-3">
         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-cyan-600 shadow-md shadow-emerald-500/15">
           <Phone className="h-4 w-4 text-white" />
@@ -51,19 +60,19 @@ export function Header({ user, connected, onlineCount, canInstall, onInstall, on
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        {canInstall && onInstall && (
-          <button
-            type="button"
-            onClick={onInstall}
+        {!isNativeApp && (
+          <a
+            href={ANDROID_APK_URL}
+            download="VoiceCall.apk"
             className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-2.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/25 active:scale-95"
-            title="Install VoiceCall as an app"
+            title="Download VoiceCall Android App (.apk)"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>Install</span>
-          </button>
+            <span>App</span>
+          </a>
         )}
-        <span className="hidden rounded-lg bg-slate-950/70 px-2.5 py-1 text-[11px] font-medium text-slate-400 sm:inline-flex">
-          {onlineCount} online
+        <span className="hidden rounded-lg bg-slate-950/70 px-2 py-1 text-[11px] font-medium text-slate-400 sm:inline-flex">
+          {onlineCount} live
         </span>
         <button
           type="button"

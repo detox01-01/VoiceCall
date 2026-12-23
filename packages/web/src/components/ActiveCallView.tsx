@@ -21,12 +21,16 @@ import {
   type PeerInfo,
   type SessionMode,
 } from '@voicecall/sdk';
+import type { SavedContact } from '../utils/contactsApi';
+import type { RecentCall } from './DialerView';
 
 interface ActiveCallViewProps {
   mode: SessionMode;
   selfUser: PeerInfo;
   remotePeer: PeerInfo | null;
   participants: ParticipantState[];
+  contacts: SavedContact[];
+  recentCalls: RecentCall[];
   muted: boolean;
   deafened: boolean;
   pushToTalk: boolean;
@@ -70,6 +74,8 @@ export function ActiveCallView({
   selfUser,
   remotePeer,
   participants,
+  contacts,
+  recentCalls,
   muted,
   deafened,
   pushToTalk,
@@ -92,6 +98,29 @@ export function ActiveCallView({
   const [inviting, setInviting] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [addStatus, setAddStatus] = useState<{ exists: boolean; online: boolean; name?: string } | null>(null);
+  const [addTab, setAddTab] = useState<'contacts' | 'recents'>('contacts');
+
+  const inCallPhones = new Set([selfUser.userId, ...participants.map((p) => p.userId)]);
+  const availableContacts = contacts.filter((c) => !inCallPhones.has(c.phone));
+  const seenRecent = new Set<string>();
+  const availableRecents = recentCalls.filter((r) => {
+    if (inCallPhones.has(r.phone) || seenRecent.has(r.phone)) return false;
+    seenRecent.add(r.phone);
+    return true;
+  });
+
+  const handleQuickAdd = async (targetPhone: string) => {
+    setAddError(null);
+    setInviting(true);
+    try {
+      await onAddPerson(targetPhone);
+      setAddOpen(false);
+    } catch (err) {
+      setAddError(err instanceof Error ? err.message : 'Could not invite user.');
+    } finally {
+      setInviting(false);
+    }
+  };
 
   const isConference = participants.length > 1;
   const anyConnected = participants.some((p) => p.connectionState === 'connected');
@@ -437,6 +466,91 @@ export function ActiveCallView({
                 Ring & Add to Call
               </button>
             </form>
+
+            {/* Quick Pick from Saved Contacts / Recent Calls */}
+            <div className="mt-4 border-t border-slate-800 pt-3">
+              <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-950/70 p-1">
+                <button
+                  type="button"
+                  onClick={() => setAddTab('contacts')}
+                  className={`rounded-lg py-1.5 text-xs font-semibold transition ${
+                    addTab === 'contacts' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Contacts ({availableContacts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddTab('recents')}
+                  className={`rounded-lg py-1.5 text-xs font-semibold transition ${
+                    addTab === 'recents' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Recents ({availableRecents.length})
+                </button>
+              </div>
+
+              <div className="mt-2 max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+                {addTab === 'contacts' &&
+                  (availableContacts.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-slate-500">
+                      No other saved contacts available.
+                    </div>
+                  ) : (
+                    availableContacts.map((c) => (
+                      <div
+                        key={c.phone}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/70 bg-slate-950/50 px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-white">{c.name}</div>
+                          <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                            <span className="font-mono">{formatPhone(c.phone)}</span>
+                            <span className={c.online ? 'text-emerald-400' : 'text-slate-500'}>
+                              · {c.online ? 'Online' : 'Offline'}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={inviting}
+                          onClick={() => void handleQuickAdd(c.phone)}
+                          className="shrink-0 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500 hover:text-slate-950 disabled:opacity-40"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    ))
+                  ))}
+
+                {addTab === 'recents' &&
+                  (availableRecents.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-slate-500">
+                      No other recent callers available.
+                    </div>
+                  ) : (
+                    availableRecents.map((r) => (
+                      <div
+                        key={r.phone}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/70 bg-slate-950/50 px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-white">{r.name}</div>
+                          <div className="font-mono text-[11px] text-slate-400">{formatPhone(r.phone)}</div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={inviting}
+                          onClick={() => void handleQuickAdd(r.phone)}
+                          className="shrink-0 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500 hover:text-slate-950 disabled:opacity-40"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    ))
+                  ))}
+              </div>
+            </div>
           </div>
         </div>
       )}
