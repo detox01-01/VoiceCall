@@ -86,6 +86,7 @@ function buildIceServers(env: Env): IceServerConfig[] {
       urls: [
         'stun:stun.l.google.com:19302',
         'stun:stun1.l.google.com:19302',
+        'stun:stun.cloudflare.com:3478',
       ],
     },
   ];
@@ -1093,6 +1094,11 @@ export class SignalingHub extends DurableObject<Env> {
       const remaining = this.getRoomMembers(call.roomId);
       // If 2+ people remain in conference call, only remove this socket's call record
       if (call.accepted && remaining.length >= 2) {
+        continue;
+      }
+      // If Android background service accepted a call and is handing over to WebView
+      // (callee hadn't joined roomId on the background socket yet), keep the call alive!
+      if (call.accepted && userId === call.calleeId && !leftRooms.includes(call.roomId)) {
         continue;
       }
       const otherId = call.callerId === userId ? call.calleeId : call.callerId;

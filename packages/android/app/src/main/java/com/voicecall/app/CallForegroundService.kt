@@ -35,11 +35,17 @@ class CallForegroundService : Service() {
         const val ACTION_ENTER_BACKGROUND = "com.voicecall.app.BACKGROUND"
         const val ACTION_ENTER_FOREGROUND = "com.voicecall.app.FOREGROUND"
         const val ACTION_DECLINE = "com.voicecall.app.DECLINE"
+        const val ACTION_ANSWER = "com.voicecall.app.ANSWER"
         const val ACTION_DISMISS_RING = "com.voicecall.app.DISMISS_RING"
 
         const val EXTRA_TOKEN = "authToken"
         const val EXTRA_SERVER_URL = "serverUrl"
         const val EXTRA_CALL_ID = "callId"
+        const val EXTRA_ROOM_ID = "roomId"
+        const val EXTRA_FROM_PHONE = "fromPhone"
+        const val EXTRA_FROM_NAME = "fromName"
+        const val EXTRA_IS_CONFERENCE = "isConference"
+        const val EXTRA_AUTO_ANSWER = "autoAnswer"
 
         private const val CH_STATUS = "voicecall_status"
         private const val CH_INCOMING = "voicecall_incoming"
@@ -65,6 +71,7 @@ class CallForegroundService : Service() {
     private var authToken: String? = null
     private var serverUrl: String = "https://voicecall-signaling.detox01-01.workers.dev"
     private var shouldListen = false
+    private var answeringHandover = false
 
     override fun onCreate() {
         super.onCreate()
@@ -106,7 +113,30 @@ class CallForegroundService : Service() {
                 isAppInForeground = true
                 shouldListen = false
                 stopRinging()
-                closeSocket()
+                if (!answeringHandover) {
+                    closeSocket()
+                }
+            }
+
+            ACTION_ANSWER -> {
+                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: activeIncomingCallId
+                val roomId = intent.getStringExtra(EXTRA_ROOM_ID)
+                if (!callId.isNullOrBlank()) {
+                    val data = JSONObject().put("callId", callId)
+                    if (!roomId.isNullOrBlank()) data.put("roomId", roomId)
+                    val acceptJson = JSONObject()
+                        .put("t", "emit")
+                        .put("e", "call:accept")
+                        .put("d", data)
+                    ws?.send(acceptJson.toString())
+                }
+                stopRinging()
+                answeringHandover = true
+                // Give call:accept a brief moment to flush before handing socket to WebView
+                handler.postDelayed({
+                    answeringHandover = false
+                    closeSocket()
+                }, 450)
             }
 
             ACTION_DECLINE -> {
@@ -173,11 +203,12 @@ class CallForegroundService : Service() {
                         val data = obj.optJSONObject("d") ?: return
                         if (ev == "call:incoming") {
                             val callId = data.optString("callId")
+                            val roomId = data.optString("roomId")
                             val from = data.optJSONObject("from")
                             val name = from?.optString("displayName") ?: "Unknown"
                             val phone = from?.optString("userId") ?: ""
                             val isConf = data.optBoolean("isConference", false)
-                            handler.post { startRinging(callId, name, phone, isConf) }
+                            handler.post { startRinging(callId, roomId, name, phone, isConf) }
                         } else if (ev == "call:ended") {
                             val callId = data.optString("callId")
                             if (callId == activeIncomingCallId) {
@@ -215,7 +246,7 @@ class CallForegroundService : Service() {
         ws = null
     }
 
-    private fun startRinging(callId: String, name: String, phone: String, isConference: Boolean) {
+    private fun startRinging(callId: String, roomId: String, name: String, phone: String, isConference: Boolean) {
         stopRinging()
         activeIncomingCallId = callId
 
@@ -267,7 +298,12 @@ class CallForegroundService : Service() {
         // Show full-screen incoming call notification with Answer & Decline
         val answerIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_AUTO_ANSWER, true)
             putExtra(EXTRA_CALL_ID, callId)
+            putExtra(EXTRA_ROOM_ID, roomId)
+            putExtra(EXTRA_FROM_PHONE, phone)
+            putExtra(EXTRA_FROM_NAME, name)
+            putExtra(EXTRA_IS_CONFERENCE, isConference)
         }
         val answerPi = PendingIntent.getActivity(
             this, 1, answerIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,

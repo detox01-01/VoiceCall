@@ -4,6 +4,10 @@ import path from 'node:path';
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    // Support older Android Chrome / WebViews (Android 9-12+)
+    target: 'es2019',
+  },
   resolve: {
     alias: {
       '@voicecall/protocol': path.resolve(__dirname, '../protocol/src/index.ts'),

@@ -131,7 +131,7 @@ export function AuthScreen({ onCheckPhone, onLogin, onSignup }: AuthScreenProps)
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Akshay"
+                  placeholder="Enter your name"
                   maxLength={32}
                   autoComplete="name"
                   className="w-full rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-3 text-sm text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"

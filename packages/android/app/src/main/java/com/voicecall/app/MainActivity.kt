@@ -17,16 +17,29 @@ import android.webkit.WebViewClient
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private val appUrl = "https://voicecall-xi.vercel.app/"
     private var serviceArmed = false
+    private var pendingPermissionRequest: PermissionRequest? = null
+    private var pendingAnswerJson: String? = null
 
     private val permissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            // Permissions requested; WebView can proceed
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val req = pendingPermissionRequest
+            pendingPermissionRequest = null
+            if (req != null) {
+                val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                if (micGranted) {
+                    req.grant(req.resources)
+                } else {
+                    req.deny()
+                }
+            }
         }
 
     inner class NativeBridge {
@@ -64,6 +77,13 @@ class MainActivity : AppCompatActivity() {
             }
             startService(intent)
         }
+
+        @JavascriptInterface
+        fun consumePendingAnswer(): String {
+            val json = pendingAnswerJson ?: ""
+            pendingAnswerJson = null
+            return json
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -82,8 +102,9 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Route call audio cleanly
-        volumeControlStream = AudioManager.STREAM_VOICE_CALL
+        // WebView <audio> elements play on STREAM_MUSIC, so bind hardware
+        // side volume buttons to STREAM_MUSIC so they adjust call loudness directly.
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         webView = WebView(this)
         setContentView(webView)
@@ -95,11 +116,16 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            userAgentString = "$userAgentString VoiceCallAndroid/1.0"
+            userAgentString = "$userAgentString VoiceCallAndroid/1.1"
         }
 
         webView.addJavascriptInterface(NativeBridge(), "VoiceCallNative")
-        webView.webViewClient = WebViewClient()
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                dispatchPendingAnswerToWebView()
+            }
+        }
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 runOnUiThread {
@@ -110,15 +136,65 @@ class MainActivity : AppCompatActivity() {
                     if (hasMic) {
                         request.grant(request.resources)
                     } else {
+                        // Android 12+ requires runtime permission BEFORE granting WebView WebRTC request
+                        pendingPermissionRequest?.deny()
+                        pendingPermissionRequest = request
                         requestPermissionsIfNeeded()
-                        request.grant(request.resources)
                     }
                 }
             }
         }
 
+        captureAnswerIntent(intent)
         requestPermissionsIfNeeded()
         webView.loadUrl(appUrl)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (captureAnswerIntent(intent)) {
+            dispatchPendingAnswerToWebView()
+        }
+    }
+
+    private fun captureAnswerIntent(intent: Intent?): Boolean {
+        if (intent == null || !intent.getBooleanExtra(CallForegroundService.EXTRA_AUTO_ANSWER, false)) {
+            return false
+        }
+        val callId = intent.getStringExtra(CallForegroundService.EXTRA_CALL_ID) ?: return false
+        val roomId = intent.getStringExtra(CallForegroundService.EXTRA_ROOM_ID) ?: return false
+        val fromPhone = intent.getStringExtra(CallForegroundService.EXTRA_FROM_PHONE) ?: ""
+        val fromName = intent.getStringExtra(CallForegroundService.EXTRA_FROM_NAME) ?: fromPhone
+        val isConf = intent.getBooleanExtra(CallForegroundService.EXTRA_IS_CONFERENCE, false)
+
+        pendingAnswerJson = JSONObject()
+            .put("callId", callId)
+            .put("roomId", roomId)
+            .put("fromPhone", fromPhone)
+            .put("fromName", fromName)
+            .put("isConference", isConf)
+            .toString()
+
+        // Immediately tell the foreground service to send call:accept & stop ringing
+        val acceptIntent = Intent(this, CallForegroundService::class.java).apply {
+            action = CallForegroundService.ACTION_ANSWER
+            putExtra(CallForegroundService.EXTRA_CALL_ID, callId)
+            putExtra(CallForegroundService.EXTRA_ROOM_ID, roomId)
+        }
+        startService(acceptIntent)
+        return true
+    }
+
+    private fun dispatchPendingAnswerToWebView() {
+        val json = pendingAnswerJson ?: return
+        val escaped = JSONObject.quote(json)
+        webView.post {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('voicecall:answer',{detail:JSON.parse($escaped)}));",
+                null,
+            )
+        }
     }
 
     private fun requestPermissionsIfNeeded() {

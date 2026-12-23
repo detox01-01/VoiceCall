@@ -9,7 +9,7 @@ import {
   type SessionMode,
 } from '@voicecall/sdk';
 import { AuthScreen } from './components/AuthScreen';
-import { Header } from './components/Header';
+import { Header, type ClientPlatform } from './components/Header';
 import { DialerView, type RecentCall } from './components/DialerView';
 import { ActiveCallView } from './components/ActiveCallView';
 import { IncomingCallModal } from './components/IncomingCallModal';
@@ -40,6 +40,30 @@ interface VoiceCallNativeBridge {
   startBackgroundService?: (authToken: string, serverUrl: string) => void;
   stopBackgroundService?: () => void;
   dismissIncomingCall?: () => void;
+  consumePendingAnswer?: () => string;
+}
+
+interface PendingNativeAnswer {
+  callId: string;
+  roomId: string;
+  fromPhone: string;
+  fromName: string;
+  isConference?: boolean;
+}
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+function detectPlatform(isNative: boolean): ClientPlatform {
+  if (isNative) return 'native';
+  if (typeof navigator === 'undefined') return 'desktop';
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (isIOS) return 'ios';
+  if (/Android/i.test(ua)) return 'android';
+  return 'desktop';
 }
 
 function getNativeBridge(): VoiceCallNativeBridge | undefined {
@@ -48,13 +72,14 @@ function getNativeBridge(): VoiceCallNativeBridge | undefined {
 
 const SESSION_TOKEN_KEY = 'voicecall_session_token';
 const RECENT_CALLS_KEY = 'voicecall_recent_calls';
+const MAX_RECENT_CALLS = 20;
 
 function loadRecentCalls(): RecentCall[] {
   try {
     const raw = localStorage.getItem(RECENT_CALLS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as RecentCall[];
-    return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT_CALLS) : [];
   } catch {
     return [];
   }
@@ -62,7 +87,7 @@ function loadRecentCalls(): RecentCall[] {
 
 function saveRecentCalls(list: RecentCall[]) {
   try {
-    localStorage.setItem(RECENT_CALLS_KEY, JSON.stringify(list.slice(0, 12)));
+    localStorage.setItem(RECENT_CALLS_KEY, JSON.stringify(list.slice(0, MAX_RECENT_CALLS)));
   } catch {
     // Ignore storage errors
   }
@@ -102,6 +127,8 @@ export default function App() {
   const [recentCalls, setRecentCalls] = useState<RecentCall[]>(() => loadRecentCalls());
   const [contacts, setContacts] = useState<SavedContact[]>([]);
   const isNativeApp = Boolean(getNativeBridge()?.isNativeApp?.());
+  const platform = detectPlatform(isNativeApp);
+  const [desktopInstallPrompt, setDesktopInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
@@ -115,6 +142,7 @@ export default function App() {
   const [echoCancellation, setEchoCancellation] = useState(true);
   const [noiseSuppression, setNoiseSuppression] = useState(true);
   const [autoGainControl, setAutoGainControl] = useState(true);
+  const [enhancedNoiseCancellation, setEnhancedNoiseCancellation] = useState(true);
   const [pushToTalk, setPushToTalk] = useState(false);
   const [pttActive, setPttActive] = useState(false);
   const [pushState, setPushState] = useState<PushState>('disabled');
@@ -131,7 +159,7 @@ export default function App() {
 
   const addRecentCall = useCallback((entry: RecentCall) => {
     setRecentCalls((prev) => {
-      const next = [entry, ...prev.filter((r) => r.phone !== entry.phone || Date.now() - r.timestamp > 5000)].slice(0, 12);
+      const next = [entry, ...prev.filter((r) => r.phone !== entry.phone || Date.now() - r.timestamp > 5000)].slice(0, MAX_RECENT_CALLS);
       saveRecentCalls(next);
       return next;
     });
@@ -271,12 +299,23 @@ export default function App() {
     const onOnline = () => {
       void clientRef.current?.reconnectNow();
     };
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDesktopInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setDesktopInstallPrompt(null);
+    };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('online', onOnline);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
     };
   }, []);
 
@@ -406,6 +445,60 @@ export default function App() {
     }
   }, [selfUser, refreshContacts]);
 
+  // Handle Answer button tapped on Android lock-screen incoming call notification
+  useEffect(() => {
+    if (!selfUser || !connected) return;
+
+    const handleNativeAnswer = async (payload: PendingNativeAnswer) => {
+      if (!payload?.roomId || !clientRef.current) return;
+      setIncomingCall(null);
+      getNativeBridge()?.dismissIncomingCall?.();
+      addRecentCall({
+        phone: payload.fromPhone || '',
+        name: payload.fromName || formatPhone(payload.fromPhone || ''),
+        type: payload.isConference ? 'conference' : 'incoming',
+        timestamp: Date.now(),
+      });
+      try {
+        await clientRef.current.unlockAudio();
+        await clientRef.current.joinAcceptedCallRoom(
+          payload.roomId,
+          payload.fromPhone
+            ? {
+                userId: payload.fromPhone,
+                displayName: payload.fromName || payload.fromPhone,
+                gameId: 'standalone',
+                muted: false,
+                deafened: false,
+              }
+            : undefined,
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Could not join call.');
+      }
+    };
+
+    // Cold start case
+    const rawPending = getNativeBridge()?.consumePendingAnswer?.();
+    if (rawPending) {
+      try {
+        void handleNativeAnswer(JSON.parse(rawPending) as PendingNativeAnswer);
+      } catch {
+        // Ignore malformed payload
+      }
+    }
+
+    // Warm resume case (onNewIntent)
+    const onNativeEvent = (e: Event) => {
+      const detail = (e as CustomEvent<PendingNativeAnswer>).detail;
+      if (detail) void handleNativeAnswer(detail);
+    };
+    window.addEventListener('voicecall:answer', onNativeEvent);
+    return () => {
+      window.removeEventListener('voicecall:answer', onNativeEvent);
+    };
+  }, [selfUser, connected, addRecentCall]);
+
   const handleSaveContact = async (phone: string, name: string) => {
     const token = getSavedToken();
     if (!token || !selfUser) throw new Error('Not logged in.');
@@ -497,13 +590,21 @@ export default function App() {
     }
   };
 
+  const handleInstallDesktop = async () => {
+    if (!desktopInstallPrompt) return;
+    await desktopInstallPrompt.prompt();
+    const { outcome } = await desktopInstallPrompt.userChoice;
+    if (outcome === 'accepted') setDesktopInstallPrompt(null);
+  };
+
   const handleAudioOption = async (
-    key: 'echoCancellation' | 'noiseSuppression' | 'autoGainControl',
+    key: 'echoCancellation' | 'noiseSuppression' | 'autoGainControl' | 'enhancedNoiseCancellation',
     value: boolean,
   ) => {
     if (key === 'echoCancellation') setEchoCancellation(value);
     if (key === 'noiseSuppression') setNoiseSuppression(value);
     if (key === 'autoGainControl') setAutoGainControl(value);
+    if (key === 'enhancedNoiseCancellation') setEnhancedNoiseCancellation(value);
     await clientRef.current?.setAudioOptions({ [key]: value });
   };
 
@@ -543,7 +644,9 @@ export default function App() {
           user={selfUser}
           connected={connected}
           onlineCount={onlineCount}
-          isNativeApp={isNativeApp}
+          platform={platform}
+          canInstallDesktop={Boolean(desktopInstallPrompt)}
+          onInstallDesktop={() => void handleInstallDesktop()}
           onOpenSettings={() => setSettingsOpen(true)}
           onLogout={handleLogout}
         />
@@ -670,6 +773,7 @@ export default function App() {
           echoCancellation={echoCancellation}
           noiseSuppression={noiseSuppression}
           autoGainControl={autoGainControl}
+          enhancedNoiseCancellation={enhancedNoiseCancellation}
           pushToTalk={pushToTalk}
           pushState={pushState}
           onTogglePush={(enable) => void handleTogglePush(enable)}

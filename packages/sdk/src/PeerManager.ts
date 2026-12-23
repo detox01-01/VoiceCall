@@ -132,6 +132,23 @@ export class PeerManager {
 
     pc.onconnectionstatechange = () => {
       this.callbacks.onConnectionStateChange(userId, pc.connectionState);
+      if (pc.connectionState === 'failed') {
+        try {
+          pc.restartIce();
+        } catch {
+          // Ignore if browser doesn't support restartIce
+        }
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') {
+        try {
+          pc.restartIce();
+        } catch {
+          // Ignore
+        }
+      }
     };
 
     this.peers.set(userId, entry);

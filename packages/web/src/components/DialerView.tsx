@@ -290,6 +290,58 @@ export function DialerView({
               )}
             </div>
 
+            {/* Recent Calls between number input and Call button */}
+            {recentCalls.length > 0 && (
+              <div className="mt-4 rounded-2xl border border-slate-800/80 bg-slate-950/50 p-2">
+                <div className="mb-1.5 flex items-center gap-1.5 px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  <Clock className="h-3 w-3" />
+                  Recent Calls
+                </div>
+                <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                  {recentCalls.slice(0, 6).map((item) => {
+                    const saved = contactMap.get(item.phone);
+                    const displayName = saved?.name || item.name;
+                    return (
+                      <div
+                        key={`dial-${item.phone}-${item.timestamp}`}
+                        className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 transition hover:bg-slate-800/60"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setPhone(normalizePhone(item.phone))}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                        >
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-800 text-xs font-semibold text-slate-200">
+                            {displayName.slice(0, 2).toUpperCase()}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-medium text-white">{displayName}</div>
+                            <div className="flex items-center gap-1 text-[11px] text-slate-400">
+                              {item.type === 'incoming' && <PhoneIncoming className="h-3 w-3 text-emerald-400" />}
+                              {item.type === 'outgoing' && <PhoneOutgoing className="h-3 w-3 text-cyan-400" />}
+                              {item.type === 'missed' && <PhoneMissed className="h-3 w-3 text-rose-400" />}
+                              {item.type === 'conference' && <Users className="h-3 w-3 text-indigo-400" />}
+                              <span className="font-mono">{formatPhone(item.phone)}</span>
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCall(item.phone, displayName)}
+                          disabled={!connected}
+                          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400 transition hover:bg-emerald-500 hover:text-slate-950 disabled:opacity-40 active:scale-95"
+                          aria-label={`Call ${displayName}`}
+                          title={`Call ${displayName}`}
+                        >
+                          <Phone className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={!canCall}

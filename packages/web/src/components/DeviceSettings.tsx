@@ -7,12 +7,16 @@ interface DeviceSettingsProps {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
+  enhancedNoiseCancellation: boolean;
   pushToTalk: boolean;
   pushState: PushState;
   onTogglePush: (enable: boolean) => void;
   onDeviceChange: (deviceId: string) => void;
   onRefreshDevices: () => void;
-  onToggleOption: (key: 'echoCancellation' | 'noiseSuppression' | 'autoGainControl', value: boolean) => void;
+  onToggleOption: (
+    key: 'echoCancellation' | 'noiseSuppression' | 'autoGainControl' | 'enhancedNoiseCancellation',
+    value: boolean,
+  ) => void;
   onTogglePushToTalk: (value: boolean) => void;
   onClose: () => void;
 }
@@ -23,6 +27,7 @@ export function DeviceSettings({
   echoCancellation,
   noiseSuppression,
   autoGainControl,
+  enhancedNoiseCancellation,
   pushToTalk,
   pushState,
   onTogglePush,
@@ -111,6 +116,12 @@ export function DeviceSettings({
             description="Hold Space (PC) or Hold button (phone) to speak."
             checked={pushToTalk}
             onChange={onTogglePushToTalk}
+          />
+          <ToggleRow
+            label="Enhanced Noise Cancellation"
+            description="Cuts fan/AC rumble, hiss, and quiet background noise with a voice gate."
+            checked={enhancedNoiseCancellation}
+            onChange={(v) => onToggleOption('enhancedNoiseCancellation', v)}
           />
           <ToggleRow
             label="Echo Cancellation"

@@ -5,11 +5,15 @@ import { formatPhone, type PeerInfo } from '@voicecall/sdk';
 export const ANDROID_APK_URL =
   'https://github.com/detox01-01/VoiceCall/releases/latest/download/VoiceCall.apk';
 
+export type ClientPlatform = 'native' | 'ios' | 'android' | 'desktop';
+
 interface HeaderProps {
   user: PeerInfo;
   connected: boolean;
   onlineCount: number;
-  isNativeApp: boolean;
+  platform: ClientPlatform;
+  canInstallDesktop: boolean;
+  onInstallDesktop: () => void;
   onOpenSettings: () => void;
   onLogout: () => void;
 }
@@ -18,7 +22,9 @@ export function Header({
   user,
   connected,
   onlineCount,
-  isNativeApp,
+  platform,
+  canInstallDesktop,
+  onInstallDesktop,
   onOpenSettings,
   onLogout,
 }: HeaderProps) {
@@ -60,7 +66,7 @@ export function Header({
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        {!isNativeApp && (
+        {platform === 'android' && (
           <a
             href={ANDROID_APK_URL}
             download="VoiceCall.apk"
@@ -70,6 +76,17 @@ export function Header({
             <Download className="h-3.5 w-3.5" />
             <span>App</span>
           </a>
+        )}
+        {platform === 'desktop' && canInstallDesktop && (
+          <button
+            type="button"
+            onClick={onInstallDesktop}
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-2.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/25 active:scale-95"
+            title="Install VoiceCall as a desktop app"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Install</span>
+          </button>
         )}
         <span className="hidden rounded-lg bg-slate-950/70 px-2 py-1 text-[11px] font-medium text-slate-400 sm:inline-flex">
           {onlineCount} live

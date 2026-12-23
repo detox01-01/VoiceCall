@@ -38,7 +38,13 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
 
   private selfUser: PeerInfo | null = null;
   private iceServers: IceServerConfig[] = [
-    { urls: 'stun:stun.l.google.com:19302' },
+    {
+      urls: [
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+        'stun:stun.cloudflare.com:3478',
+      ],
+    },
   ];
 
   private mode: SessionMode = 'idle';
@@ -432,6 +438,43 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
     this.socket?.emit(SocketEvents.CALL_DECLINE, { callId });
   }
 
+  /** Join an accepted call room directly (used when Android lock-screen Answer hands off to WebView). */
+  async joinAcceptedCallRoom(roomId: string, remotePeer?: PeerInfo): Promise<void> {
+    if (!this.socket?.connected) throw new Error('Not connected to server.');
+    const normalized = normalizeId(roomId);
+    if (!normalized) throw new Error('Invalid call room.');
+
+    if (this.mode !== 'idle') {
+      this.leave();
+    }
+
+    const stream = await this.audio.ensureLocalStream();
+    this.peerManager.setLocalStream(stream);
+
+    this.activeRoomId = normalized;
+    this.activeCallId = null;
+    this.remoteCallPeer = remotePeer ?? null;
+    if (remotePeer) this.upsertParticipant(remotePeer);
+    this.setMode('call');
+
+    await new Promise<void>((resolve, reject) => {
+      this.socket!.emit(SocketEvents.ROOM_JOIN, { roomId: normalized }, async (raw) => {
+        const ack = raw as RoomJoinAck;
+        if (!ack?.ok) {
+          reject(new Error(ack?.error || 'Could not join call.'));
+          return;
+        }
+        const peers = ack.peers ?? [];
+        for (const peer of peers) {
+          this.upsertParticipant(peer);
+          await this.peerManager.createOffer(peer.userId);
+        }
+        this.broadcastAudioState();
+        resolve();
+      });
+    });
+  }
+
   /** Join (or create) a voice room by code (for game SDK compatibility). */
   async joinRoom(roomId: string): Promise<string> {
     if (!this.socket?.connected) throw new Error('Not connected to server.');
@@ -528,7 +571,10 @@ export class VoiceClient extends EventEmitter<VoiceClientEvents> {
   }
 
   async setAudioOptions(options: Partial<AudioOptions>): Promise<void> {
-    await this.audio.setOptions(options);
+    const newStream = await this.audio.setOptions(options);
+    if (newStream) {
+      this.peerManager.setLocalStream(newStream);
+    }
   }
 
   async setInputDevice(deviceId: string | undefined): Promise<void> {
